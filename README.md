@@ -116,8 +116,8 @@ The online store reads stock live from the store system, and checkout checks and
 You need **Docker Desktop** and **Git**. Run every command from the repository root.
 
 ```bash
-git clone https://github.com/Alfredd43/Warehousing-model.git
-cd Warehousing-model
+git clone https://github.com/jessie0707a/Retail-inventory-Medallion-DW.git
+cd Retail-inventory-Medallion-DW
 docker compose up -d                                              # PostgreSQL, Python, CloudBeaver
 docker compose exec python python /workspace/scripts/build.py      # build pethaven_demo with a week of sample data
 docker compose -f docker-compose.yml -f workspace/dashboard/compose.dashboard.yml up -d dashboard
