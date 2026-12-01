@@ -21,3 +21,4 @@ __pycache__/
 # --- Lab Environment database files (created by docker-compose volumes) ---
 data/
 Warehousing-model/
+Warehousing-model/
