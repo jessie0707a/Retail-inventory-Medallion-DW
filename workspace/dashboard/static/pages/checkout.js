@@ -1,4 +1,4 @@
-// Potential lost sales (UC1, owner; Report 3): items blocked at checkout, with the
+// Potential lost sales (UC1, owner; Report 2): items blocked at checkout, with the
 // customer's source checkout record. Shown as a card on the Overview page; the
 // selected checkout opens in detailRoot (full width below the card's column).
 
@@ -7,7 +7,7 @@ import { h, clear, fmt, badge, card, state, loading, table, kv, errorState, keep
 
 const money = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" });
 
-const REASON = { stale: "Website out of date", split: "No single store had enough" };
+const REASON = { sold_out: "Sold out after it went in the bag", split: "No single store had enough" };
 const SHOWN = 5;
 
 export default {
@@ -89,10 +89,8 @@ export default {
             columns: [
               { label: "Product", render: (r) => r.product_name,
                 sub: (r) => `${fmt.num(r.requested)} wanted · ${r.pickup_store.replace("PetHaven ", "")} · ${fmt.dateTime(r.attempted_at)}` },
-              { label: "Why", render: (r) => badge(REASON[r.reason_code], r.reason_code === "stale" ? "warning" : "info"),
-                sub: (r) => (r.reason_code === "stale"
-                  ? `website showed ${fmt.num(r.website_shown_then)}, stores had ${fmt.num(r.combined_available_then)}`
-                  : `stores had ${fmt.num(r.combined_available_then)} in total`) },
+              { label: "Why", render: (r) => badge(REASON[r.reason_code], r.reason_code === "sold_out" ? "warning" : "info"),
+                sub: (r) => `stores had ${fmt.num(r.combined_available_then)} in total` },
               { label: "Value", num: true, render: (r) => money.format(r.value) },
             ],
             rows: shown, rowKey: (r) => r.event_id, selectedKey: params.event,
@@ -111,14 +109,12 @@ export default {
       if (!attempt) return card({ id: "attempt", title: "Source checkout record", actions: close, body: loading() });
       const a = attempt.data.attempt;
       const items = attempt.data.items;
-      const differ = items.some((i) => i.website_values_differ);
       return card({
         id: "attempt", title: `Customer checkout (attempt ${a.attempt_no})`,
         subtitle: "As recorded by the online store.",
         actions: close,
         body: h("div", {},
           h("div", { class: "card-body" },
-            differ ? h("div", { class: "banner warn" }, "The website number captured at checkout differs from the report's reconstruction for at least one item. Investigate before relying on either value.") : null,
             kv([
               ["Basket", `Bag ${a.basket_id} (${a.basket_status === "open" ? "still open" : "checked out"})`],
               ["Outcome", a.outcome === "blocked" ? badge("Blocked before payment", "warning") : a.outcome === "paid" ? badge("Paid", "success") : a.outcome],
@@ -131,9 +127,8 @@ export default {
             columns: [
               { label: "Item", render: (i) => i.title, sub: (i) => i.item_no },
               { label: "Requested", num: true, render: (i) => fmt.num(i.quantity) },
-              { label: "Website snapshot (source)", num: true, render: (i) => fmt.num(i.website_qty_shown) },
-              { label: "Report reconstruction", num: true, render: (i) => (i.report_website_shown === null ? "—" : fmt.num(i.report_website_shown)),
-                sub: (i) => (i.report_combined_available === null ? "" : `combined available ${fmt.num(i.report_combined_available)}`) },
+              { label: "In stock when checked", num: true, render: (i) => fmt.num(i.website_qty_shown),
+                sub: (i) => "all stores combined" },
               { label: "Result", render: (i) => (i.result === "available" ? badge("Available", "success") : badge("Unavailable", "warning")) },
               { label: "Supplying collection point", render: (i) => (i.source_cp_name ? i.source_cp_name.replace("Click & Collect - ", "") : "None") },
             ],

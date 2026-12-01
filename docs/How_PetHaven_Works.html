@@ -38,9 +38,9 @@
 <ol>
   <li><b>The store system</b> — the tills and stock records in the five shops. It always knows exactly what's on each shelf.</li>
   <li><b>The supplier delivery system</b> — records when suppliers drop off new stock at a shop.</li>
-  <li><b>The online store</b> — the website. It shows customers <b>one number per product</b>: how many are available across all five shops combined.</li>
+  <li><b>The online store</b> — the website. It shows customers <b>one number per product</b>: how many are available across all five shops combined, read live from the shops' system.</li>
 </ol>
-<p>The business problem is that this number isn't live. Before this project it was updated only <b>once a day</b>, so it could show stock that no shop had. The prototype now corrects it with a <b>refresh</b> that runs automatically <b>every 3 minutes</b>, and checks real stock before payment. Between refreshes it can still be out of date ("stale"), and the warehouse measures that.</p>
+<p>Each system keeps its own records in its own way, so nobody can see the whole business in one place. The prototype brings everything together in a <b>data warehouse</b>, and makes sure an online customer is never charged for stock that has gone: the website reads the shops' stock live, and real stock is checked again before payment.</p>
 <p>Behind all three systems sits a <b>data warehouse</b>: one central record of every stock movement in the business. It's the business's record book: it watches and writes everything down, and all the reports read from it. It doesn't run the shops or the website.</p>
 <p>All three systems know a product by the same <b>item number</b>: the dog food is <i>P001</i> in the shops, at the supplier and on the website. What differs is how each system numbers its own transactions: a shop sale has a <b>receipt number</b>, an online purchase has an <b>order ID</b>, and a delivery has a <b>supplier ID</b> and <b>supplier order number</b>. The warehouse keeps that number on every record, so anything can be traced back. The systems still name the shops differently (Parramatta is store 101 at the till, NSW-PARRA for deliveries and CP-PARRAMATTA online), so the warehouse translates those into one code, <i>S01</i>.</p>
 
@@ -50,28 +50,28 @@
   <li><b>The shop's stock drops straight away.</b> Parramatta had 37 bags; now it has 35.</li>
   <li><b>The sale is copied to the warehouse automatically,</b> in the same instant:
     <ul>
-      <li><b>Copy:</b> the sale is copied exactly as the till recorded it, with its receipt number.</li>
-      <li><b>Translate:</b> the store number is converted into the warehouse's code (Parramatta becomes S01). The dog food is already P001 everywhere.</li>
-      <li><b>Check:</b> if the warehouse doesn't know the item yet (for example a brand-new product nobody has added to its product list), the record is set aside with the note "Unknown item", instead of being guessed. It loads as soon as someone adds the item.</li>
-      <li><b>Save:</b> the warehouse records "Parramatta, dog food, −2, at this time, receipt 29".</li>
+      <li><b>Copy</b> (the <i>bronze</i> layer): the sale is copied exactly as the till recorded it, with its receipt number.</li>
+      <li><b>Translate</b> (the <i>silver</i> layer): the store number is converted into the warehouse's code (Parramatta becomes S01). The dog food is already P001 everywhere.</li>
+      <li><b>Check</b> (also <i>silver</i>): if the warehouse doesn't know the item yet (for example a brand-new product nobody has added to its product list), the record is set aside with the note "Unknown item", instead of being guessed. It loads as soon as someone adds the item.</li>
+      <li><b>Save</b> (the <i>gold</i> layer): the warehouse records "Parramatta, dog food, −2, at this time, receipt 29". The reports and the dashboard read only this layer.</li>
     </ul>
   </li>
-  <li><b>The website doesn't change.</b> It still says 183 available, even though there are really 181. This is the out-of-date number the project is about, and it stays that way until the next refresh.</li>
+  <li><b>The website changes straight away too</b> (183 → 181), because it reads the shops' stock live.</li>
 </ol>
 <p>If the customer buys several things at once, they all go on one receipt. If even one item isn't on the shelf, the whole sale is refused.</p>
 
 <h2 class="page-break">2. A customer buys online</h2>
 <p class="example">Example: a customer in Bondi buys 2 bags of dog food online.</p>
 <ol>
-  <li><b>They add items to their bag.</b> The website only allows what its number says is in stock. Nothing is set aside yet, and the website number doesn't change. Bags never expire.</li>
+  <li><b>They add items to their bag.</b> The website only allows what the shops have right now. Nothing is set aside yet, so the stock can still be sold in a shop. Bags never expire.</li>
   <li><b>They choose where to collect.</b> The website lists every shop that has their items, best first. Here Bondi Junction has the dog food and is closest, so it's top of the list.</li>
   <li><b>They press checkout. Before any money is taken,</b> the system checks the <b>real</b> stock at the chosen shop. Bondi has enough.</li>
   <li><b>Payment goes through and the order is created.</b> Bondi sets the 2 bags aside behind the counter: 2 fewer on the shelf, 2 more "reserved".</li>
-  <li><b>The website number drops straight away</b> (183 → 181). The website knows about its own sales.</li>
+  <li><b>The website number drops straight away</b> (183 → 181), because the set-aside bags have left the shelf.</li>
   <li><b>The warehouse records the reservation</b> automatically, as with shop sales.</li>
   <li><b>The customer collects</b> at Bondi, and the reserved bags leave the shop.</li>
 </ol>
-<p>If the customer cancels before collecting, the items go back on the shelf. If they never come, the overdue clean-up, which staff run by hand, cancels any order that has been ready for more than 3 days and puts the items back on the shelf. The 3 days start when the last item reaches the pickup store, so a late transfer is never counted against the customer. Either way, the website only finds out at the next refresh.</p>
+<p>If the customer cancels before collecting, the items go back on the shelf. If they never come, the overdue clean-up, which staff run by hand, cancels any order that has been ready for more than 3 days and puts the items back on the shelf. The 3 days start when the last item reaches the pickup store, so a late transfer is never counted against the customer. Either way, the website shows the items again straight away.</p>
 <p><b>Two customers, one item left:</b> putting something in a bag doesn't hold it. Whoever checks out first gets it. The other customer's checkout is stopped before payment, and the item stays in their bag.</p>
 
 <h2>3. An online customer buys items that are in different shops</h2>
@@ -90,39 +90,31 @@
 </ol>
 <p>Every step (set aside, sent, received, collected) is recorded in the warehouse, so the reports always show where each item is: <i>waiting to be sent</i>, <i>in transit</i> or <i>ready for collection</i>.</p>
 
-<h2 class="page-break">4. The website shows stock that isn't really there</h2>
-<p>This is what is left of the business problem between refreshes.</p>
-<p class="example">Example from the sample data: the website was refreshed when there were 7 aquarium kits. Since then, 5 were sold in the shops. The website still says 7, but only 2 are really left — one at Newtown and one at Penrith.</p>
+<h2 class="page-break">4. When checkout is blocked</h2>
+<p>A bag holds nothing, so stock can still go between adding it to the bag and pressing checkout. Checkout checks the real shop stock <b>before payment</b>, and stops if an item can't be supplied.</p>
+<p class="example">Example: a Bondi customer puts 1 aquarium kit in their bag. The website says 2 (one at Newtown, one at Penrith). Before they check out, both kits are sold in those shops.</p>
 <ol>
-  <li>A Bondi customer puts <b>3 kits</b> in their bag. The website says 7, so it lets them.</li>
-  <li>They press checkout. <b>Before payment</b>, the system checks the real shop stock and finds that no shop has 3 kits. There are only 2 in total.</li>
+  <li>They press checkout. <b>Before payment</b>, the system checks the real shop stock and finds no kit anywhere.</li>
   <li><b>Checkout is blocked.</b> The customer isn't charged, nothing is set aside, and they're shown which item can't be supplied. Their bag stays open, so they can remove it and buy the rest.</li>
-  <li>The warehouse records this as a <b>blocked checkout</b>, and <b>Report 3</b> lists it: <i>"website showed 7, really 2: stock sold since the last refresh, website number was out of date."</i></li>
+  <li>The warehouse records this as a <b>blocked checkout</b>, and <b>Report 2</b> lists it: <i>"sold out after it went in the bag."</i></li>
 </ol>
-<p>A checkout can also be blocked when there's enough in total but <b>no single shop</b> has the full amount — for example, 2 dog beds when the shops have 1 each. Report 3 gives that reason separately: <i>"enough stock in total but no single store had enough."</i></p>
-<p><b>Why this matters:</b> nobody is ever charged for something that can't be supplied. But the customer was still shown stock that didn't exist and walked away disappointed: a potential lost sale. That's the cost of the out-of-date number, and the reports measure it.</p>
+<p>A checkout can also be blocked when there's enough in total but <b>no single shop</b> has the full amount — in the sample data, a customer wanted 2 aquarium kits when Newtown and Penrith had 1 each. Report 2 gives that reason separately: <i>"enough stock in total but no single store had enough."</i></p>
+<p><b>Why this matters:</b> nobody is ever charged for something that can't be supplied. But the customer still walked away without it: a potential lost sale, and the dashboard shows what those cost.</p>
 
-<h2>5. The website refresh puts the website right</h2>
-<p>The website refresh runs automatically every 3 minutes. (It can also be run by hand at any time, which is how the demonstration shows it on cue.) Each time, it:</p>
-<ol>
-  <li>Asks the shops' system how many of each product are really on the shelves, across all five shops.</li>
-  <li>Updates the website with those numbers.</li>
-  <li>The warehouse then writes down what the website refresh did: a <b>before and after</b> for every number that changed (for example, <i>"aquarium kit: website 7 → 2"</i>), what was sold or delivered by suppliers since the last refresh, and whether its records agree with every shop's own records.</li>
-</ol>
-<p>The website gets its number straight from the shops, not from the warehouse. The warehouse is the record book for reports; it doesn't run the business.</p>
-<p>Right after a website refresh the website is correct again, until the next in-store sale or supplier delivery makes it stale — for at most 3 minutes.</p>
+<h2>5. The warehouse checks itself</h2>
+<p>The warehouse compares its own totals with every shop's live stock for every product (Report 5), and lists any record it set aside with a reason. The dashboard's <b>Data quality</b> tile shows "All loaded" when everything matches, and a yellow banner appears on every page when it doesn't.</p>
 
 <h2 class="page-break">In one line each</h2>
 <table>
   <tr><th>Situation</th><th>What happens</th></tr>
-  <tr><td>In-store sale</td><td>Shelf drops instantly, warehouse updated instantly, website unchanged until refresh</td></tr>
-  <tr><td>Supplier delivery</td><td>Shelf rises instantly, warehouse updated instantly, website unchanged until refresh</td></tr>
+  <tr><td>In-store sale</td><td>Shelf, website and warehouse all updated instantly</td></tr>
+  <tr><td>Supplier delivery</td><td>Shelf and website rise instantly, cartons converted to units in the warehouse</td></tr>
   <tr><td>Online order</td><td>Customer picks from the shops that have their items; real stock checked before payment; set aside; website drops instantly</td></tr>
   <tr><td>Items in different shops</td><td>Each item set aside where it's found, sent to the chosen shop, collected together once all have arrived</td></tr>
   <tr><td>Two customers, one item left</td><td>Whoever checks out first gets it; the other is stopped before payment and keeps it in their bag</td></tr>
   <tr><td>Not collected within 3 days of being ready</td><td>Cancelled when staff run the overdue clean-up, items back on the shelf</td></tr>
-  <tr><td>Website shows stock that's gone</td><td>Checkout blocked before payment, no charge, recorded as a potential lost sale in Report 3</td></tr>
-  <tr><td>Website refresh (every 3 minutes, or by hand)</td><td>Website corrected straight from the shops' shelf totals; the warehouse logs every change before → after</td></tr>
+  <tr><td>Item sold out after it went in the bag</td><td>Checkout blocked before payment, no charge, recorded as a potential lost sale in Report 2</td></tr>
+  <tr><td>Unknown item from a source</td><td>Set aside with a reason, not guessed; loads once someone adds it to the product list</td></tr>
 </table>
 
 </body>

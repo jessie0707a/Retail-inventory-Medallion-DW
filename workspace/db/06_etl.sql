@@ -29,7 +29,7 @@
 -- etl.run_etl() straight after the source change, in the same transaction
 -- (near-real-time micro-batch), so the warehouse is never behind the stores.
 -- It can also be run by hand: SELECT etl.run_etl();  (e.g. after adding an
--- item). Loading a website sync (07_sync.sql) runs it first as well.
+-- item).
 -- =============================================================================
 
 
@@ -95,7 +95,7 @@ CREATE TABLE etl.etl_run (
     CONSTRAINT pk_etl_run PRIMARY KEY (etl_run_id)
 );
 COMMENT ON TABLE etl.etl_run IS
-'One row per ETL pass: what started it (cdc:<source table>, sync or manual), when, and how many staged rows it loaded, rejected or skipped.';
+'One row per ETL pass: what started it (cdc:<source table> or manual), when, and how many staged rows it loaded, rejected or skipped.';
 
 ALTER TABLE dw.fact_stock_event
     ADD CONSTRAINT fk_fact_etl_run FOREIGN KEY (etl_run_id) REFERENCES etl.etl_run (etl_run_id);
@@ -316,8 +316,6 @@ LANGUAGE sql AS $$
       FROM etl.store_xref x
       JOIN store_ops.store s ON s.store_no = x.source_code
      WHERE x.source_system = 'STORE'
-    UNION ALL
-    SELECT 'ONLINE', 'PetHaven Online', 'online', NULL, NULL
     ON CONFLICT (store_code) DO UPDATE
        SET store_name = EXCLUDED.store_name,
            suburb     = EXCLUDED.suburb,

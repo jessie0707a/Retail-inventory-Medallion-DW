@@ -5,7 +5,7 @@
 
 import { get } from "../api.js";
 import lostSales from "./checkout.js";
-import { h, clear, fmt, card, state, loading, errorState, keepFocus, duration, countdown, syncTicker, SYNC_TRIGGER } from "../components/ui.js";
+import { h, clear, fmt, card, state, loading, errorState, keepFocus } from "../components/ui.js";
 
 const money = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD", maximumFractionDigits: 0 });
 const pct = new Intl.NumberFormat("en-AU", { style: "percent", maximumFractionDigits: 0 });
@@ -25,8 +25,6 @@ export default {
       app.setParams({ ...LOST_RESET, ...patch });
       lostRoot.scrollIntoView({ behavior: "smooth", block: "start" });
     };
-
-    syncTicker(top, app, () => data?.sync);
 
     async function load() {
       const my = ++token;
@@ -59,17 +57,18 @@ export default {
 
     // ---------- headline numbers ----------
     function tile({ label, value, note, tone, page, params, onclick }) {
-      return h("a", { class: `kpi ${tone}`, href: `#/${page}${params ? `?${params}` : ""}`, onclick },
+      const attrs = page ? { class: `kpi ${tone}`, href: `#/${page}${params ? `?${params}` : ""}`, onclick } : { class: `kpi ${tone}` };
+      return h(page ? "a" : "div", attrs,
         h("span", { class: "kpi-label" }, label),
         h("strong", { class: "kpi-value" }, value),
         note ? h("span", { class: "kpi-note" }, note) : null);
     }
 
     function kpis() {
-      const { website: w, sync: s, lost_sales: l, sales_7_days: sales, out_of_stock: oos } = data;
-      const running = s.scheduler_status === "running";
+      const { quality: q, lost_sales: l, sales_7_days: sales, out_of_stock: oos } = data;
       const store = sales["in-store"], online = sales.online;
-      return h("div", { class: "kpis" },
+      const issues = q.rejected_rows + q.mismatched_pairs;
+      return h("div", { class: "kpis kpis-4" },
         tile({ label: "Sales", page: "inventory",
           value: money.format(store.value + online.value),
           note: `in-store ${money.format(store.value)} · online ${money.format(online.value)}`,
@@ -84,24 +83,17 @@ export default {
           value: `${fmt.num(oos.shelves)} shel${oos.shelves === 1 ? "f" : "ves"}`,
           note: oos.shelves ? `in ${plural(oos.stores, "store", "stores")}` : "every store has every product",
           tone: oos.shelves ? "bad" : "good" }),
-        tile({ label: "Website accuracy", page: "website",
-          value: w.out_of_date ? `${w.out_of_date} wrong` : "All correct",
-          note: w.out_of_date ? `of ${w.products} products show the wrong stock` : `${w.products} of ${w.products} products match the stores`,
-          tone: w.out_of_date ? "bad" : "good" }),
-        tile({ label: "Next website refresh", page: "website",
-          value: running ? h("span", { "data-until": s.next_sync_at }, countdown(s.next_sync_at)) : "Not running",
-          note: running ? `every ${duration(s.interval_seconds)} · last ${fmt.time(s.last_sync_at)} (${SYNC_TRIGGER[s.last_sync_trigger] || s.last_sync_trigger})`
-                        : "website only updates on a manual refresh",
-          tone: running ? "good" : "warn" }));
+        tile({ label: "Data quality",
+          value: issues ? `${fmt.num(issues)} issue${issues === 1 ? "" : "s"}` : "All loaded",
+          note: `${fmt.num(q.matching_pairs)} of ${fmt.num(q.compared_pairs)} store-product pairs reconcile` +
+                (q.rejected_rows ? ` · ${fmt.num(q.rejected_rows)} rejected by the ETL` : ""),
+          tone: issues ? "warn" : "good" }));
     }
 
     // ---------- which part of the business needs the owner ----------
     function attention() {
-      const { website: w, quality: q, stores } = data;
+      const { quality: q, stores } = data;
       const items = [];
-      if (w.out_of_date)
-        items.push(h("li", { class: "todo-bad" }, dot(), h("span", { class: "todo-text" }, `${plural(w.out_of_date, "product shows", "products show")} the wrong stock on the website`),
-          h("a", { href: "#/website" }, "See website stock")));
       if (q.incomplete)
         items.push(h("li", { class: "todo-warn" }, dot(), h("span", { class: "todo-text" },
           `${plural(q.rejected_rows + q.mismatched_pairs, "record", "records")} could not be loaded into the reports`)));
@@ -118,7 +110,7 @@ export default {
         id: "attention", title: "Needs attention",
         body: items.length
           ? h("ul", { class: "todo" }, items)
-          : state("", "All stores are running normally", "The website matches the stores, and no store has a blocked checkout, an empty shelf or an overdue order."),
+          : state("", "All stores are running normally", "No store has a blocked checkout, an empty shelf or an overdue order, and every record is in the warehouse."),
       });
     }
 

@@ -1,4 +1,4 @@
-// Click & collect orders (UC4, store staff; Report 5): which orders a store must send,
+// Click & collect orders (UC3, store staff; Report 4): which orders a store must send,
 // receive or hand over, most urgent first.
 
 import { get } from "../api.js";

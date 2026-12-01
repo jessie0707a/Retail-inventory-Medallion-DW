@@ -7,15 +7,13 @@
 -- Prerequisites: seed/01_reference_data.sql.
 -- Timeline (Sydney time, relative to the day the build runs):
 --   7 days ago 07:00  opening stock: one supplier delivery docket per store and supplier
---   7 days ago 08:00  sync #1: the website gets its first real numbers
 --   6..1 days ago     till sales (some multi-item receipts), restock supplier deliveries,
 --                     7 paid online orders (one 3-item order collected at
 --                     the customer's chosen store with 2 items coming from
 --                     another store and still in transit), 1 checkout
---                     blocked before payment because the website number was
---                     stale, 2 collections, 1 cancellation, 1 overdue collection
---   now               sync #2: the "initial" sync for the demo; the website is
---                     correct and nothing is pending
+--                     blocked before payment because no single store had the
+--                     whole quantity, 2 collections, 1 cancellation, 1 overdue
+--                     collection
 -- Products are given by item number, which every system shares. Stores are
 -- given in each system's own store code (store 101, NSW-PARRA, ...).
 -- =============================================================================
@@ -87,9 +85,6 @@ END;
 $$;
 DROP TABLE opening_cartons;
 
--- 7 days ago 08:00: first sync, so the website starts with real numbers.
-SELECT online.sync_website_stock(pg_temp.ts(7, '08:00'), 'seed');
-
 
 -- ---------------------------------------------------------------------------
 -- 6 days ago
@@ -134,7 +129,7 @@ SELECT store_ops.collect_order('1', pg_temp.ts(4, '18:00'));                    
 SELECT online.place_online_order('2750', 'P013', 2, pg_temp.ts(4, '19:05'));
 
 -- ---------------------------------------------------------------------------
--- 3 days ago: the aquarium kit sells out at three stores (website still says 7)
+-- 3 days ago: the aquarium kit sells out at three stores (one left at Newtown and one at Penrith)
 -- ---------------------------------------------------------------------------
 SELECT store_ops.record_sale('101', '{P018}',           '{2}',   pg_temp.ts(3, '10:10'));
 SELECT store_ops.record_sale('103', '{P018}',           '{2}',   pg_temp.ts(3, '11:35'));
@@ -147,10 +142,11 @@ SELECT online.place_online_order('2026', 'P012', 1, pg_temp.ts(3, '20:05'));  --
 -- ---------------------------------------------------------------------------
 -- 2 days ago
 -- ---------------------------------------------------------------------------
--- A Bondi customer puts 3 aquarium kits in the bag: the website (stale) says
--- 7, but only 2 are left in total. Checkout is BLOCKED before payment, nothing
--- is charged or held, and the customer leaves the bag (no order is created).
-SELECT online.place_online_order('2026', 'P018', 3, pg_temp.ts(2, '09:15'));
+-- A Bondi customer puts 2 aquarium kits in the bag: the website shows 2 in
+-- stock, but they are one at Newtown and one at Penrith, and each item must
+-- come from a single store. Checkout is BLOCKED before payment, nothing is
+-- charged or held, and the customer leaves the bag (no order is created).
+SELECT online.place_online_order('2026', 'P018', 2, pg_temp.ts(2, '09:15'));
 
 SELECT store_ops.record_sale('101', '{P002}',           '{2}',   pg_temp.ts(2, '10:30'));
 SELECT store_ops.record_sale('102', '{P015}',           '{1}',   pg_temp.ts(2, '11:45'));
@@ -183,8 +179,3 @@ SELECT store_ops.dispatch_order_transfers('5', pg_temp.ts(1, '15:30'));
 SELECT online.place_online_order('2067', 'P004', 2, pg_temp.ts(1, '19:45'));  -- #6 Chatswood
 SELECT online.place_online_order('2170', 'P008', 1, pg_temp.ts(1, '21:10'));  -- #7 Liverpool -> Parramatta
 
-
--- ---------------------------------------------------------------------------
--- Now: initial sync for the demo. Website numbers become correct.
--- ---------------------------------------------------------------------------
-SELECT online.sync_website_stock(now(), 'seed');

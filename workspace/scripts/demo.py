@@ -1,4 +1,4 @@
-"""PetHaven demo commands: make business events, run the sync, show reports.
+"""PetHaven demo commands: make business events, run the ETL, show reports.
 
 Usage (from the repository root; prefix every command with
 ``docker compose exec python python /workspace/scripts/demo.py``)
@@ -10,8 +10,8 @@ Usage (from the repository root; prefix every command with
           [--order PO-2001]          supplier order number (default: numbered by the system)
     order 2026 P003 2 [P013 2 ...]   online bag from a customer postcode: shows the pickup options,
           [--pickup S03]             then checks out at the chosen store (default: best option).
-                                     Real stock is checked BEFORE payment; blocked if any item is
-                                     unavailable in every store
+                                     Real stock is checked BEFORE payment; blocked if no single
+                                     store can supply an item
     options 9                        pickup options for bag 9 (stores holding at least one item)
     remove 9 P013                    remove an item from bag 9 (after a blocked checkout)
     checkout 9 [--pickup S02]        check out bag 9 again
@@ -22,24 +22,17 @@ Usage (from the repository root; prefix every command with
     cancel 6 [--reason "..."]        order 6 cancelled, held stock back on a shelf
 
   Integration
-    sync                             RUN SYNC NOW: website takes the shelf totals from the store
-                                     system; the warehouse logs before/after of every change
-    scheduler start [--interval N]   start the automatic sync in the background (every
-                                     SYNC_INTERVAL_SECONDS = 180 s, from pethaven_db.py)
-    scheduler stop | status          stop it / show its interval, last and next sync
     etl                              run one ETL pass by hand and show the latest runs
     add-item P019                    data steward adds an item to the warehouse product list
                                      (its rejected records load on the next ETL pass)
     codes                            the item list and each store's code in every system
 
   Reports
-    online                           website number vs real stock, per product
     report stock [S01]               1 current stock by store (in-store vs reserved)
-    report staleness                 2 time since last refresh, pending events, last refresh changes
-    report blocked                   3 bag items blocked at checkout although the website showed them
-    report sales                     4 units sold per day, store and category
-    report reservations              5 click-and-collect order lines not yet collected (transfers too)
-    report reconciliation            6 warehouse vs store system, plus rejected source rows
+    report blocked                   2 bag items blocked at checkout (potential lost sales)
+    report sales                     3 units sold per day, store and category
+    report reservations              4 click-and-collect order lines not yet collected (transfers too)
+    report reconciliation            5 warehouse vs store system, plus rejected source rows
     report all                       all of the above
 
 Products are given by item number (P001), which every system shares. Stores
@@ -52,10 +45,7 @@ is passed to the source system unchanged.
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
-import time
-from pathlib import Path
 
 import psycopg2
 
@@ -77,14 +67,14 @@ def store_code(conn, system: str, code: str) -> str:
     return code
 
 
-def show_position(conn, item_no: str, note: str = "unchanged until sync") -> None:
+def show_position(conn, item_no: str) -> None:
     """Live store stock for one item next to the website number."""
     show(conn, f"Live store stock for item {item_no} (Source 1)", """
         SELECT store_no, in_store_quantity, reserved_quantity, updated_at
           FROM store_ops.store_stock WHERE item_no = %s ORDER BY store_no""", (item_no,))
-    show(conn, f"Website number (Source 3, {note})", """
-        SELECT p.item_no, p.title, s.available_quantity AS online_shown, s.last_synced_at
-          FROM online.product p JOIN online.online_stock s USING (item_no)
+    show(conn, "Website number (Source 3, live shelf total of all stores)", """
+        SELECT p.item_no, p.title, s.available_quantity AS online_shown
+          FROM online.product p JOIN online.website_stock s USING (item_no)
          WHERE p.item_no = %s""", (item_no,))
 
 
@@ -187,9 +177,9 @@ def cmd_order(conn, args) -> None:
     _, rows = db.query(conn, "SELECT online.checkout(%s, %s)", (basket_id, pickup))
     conn.commit()
     show_checkout(conn, basket_id, rows[0][0], before)
-    show(conn, "Website numbers (Source 3, lowered at once only if paid)", """
-        SELECT item_no, available_quantity AS online_shown, last_synced_at
-          FROM online.online_stock WHERE item_no = ANY(%s) ORDER BY item_no""", (item_nos,))
+    show(conn, "Website numbers now (Source 3, live: held stock has left the shelf)", """
+        SELECT item_no, available_quantity AS online_shown
+          FROM online.website_stock WHERE item_no = ANY(%s) ORDER BY item_no""", (item_nos,))
 
 
 def cmd_remove(conn, args) -> None:
@@ -265,7 +255,7 @@ def cmd_etl(conn, args) -> None:
 def cmd_add_item(conn, args) -> None:
     db.query(conn, "SELECT etl.add_item(%s), 1", (args.item_no,))
     conn.commit()
-    print(f"Added: {args.item_no} is on the warehouse product list. Run 'etl' (or 'sync') to load its waiting rows.")
+    print(f"Added: {args.item_no} is on the warehouse product list. Run 'etl' to load its waiting rows.")
 
 
 def cmd_codes(conn, args) -> None:
@@ -275,106 +265,22 @@ def cmd_codes(conn, args) -> None:
     show(conn, "Store codes in each system", "SELECT * FROM etl.v_store_codes ORDER BY store_code")
 
 
-def cmd_online(conn, args) -> None:
-    show(conn, "Website number vs real stock (Report 2 detail)", """
-        SELECT product_code, product_name, online_shown, actual_in_store, overstated_by, status
-          FROM dw.rpt_online_vs_actual ORDER BY product_code""")
-
-
-def cmd_sync(conn, args) -> None:
-    show(conn, "BEFORE sync: products whose website number is wrong", """
-        SELECT product_code, product_name, online_shown, actual_in_store, status
-          FROM dw.rpt_online_vs_actual WHERE status <> 'matches' ORDER BY product_code""")
-    _, rows = db.query(conn, "SELECT online.sync_website_stock(now(), 'manual')")
-    conn.commit()
-    sync_no = rows[0][0]
-    show(conn, f"Online store: sync {sync_no} took the shelf totals from the store system", """
-        SELECT sync_no, run_at, triggered_by, products_changed FROM online.stock_sync WHERE sync_no = %s""", (sync_no,))
-    show(conn, "Warehouse record of this sync (for reporting)", """
-        SELECT sync_id, source_sync_no, run_at, triggered_by, events_processed AS events_since_last_sync,
-               numbers_changed, store_mismatches
-          FROM dw.sync_run WHERE source_sync_no = %s""", (sync_no,))
-    show(conn, "AFTER sync: every number that changed (before -> after)", """
-        SELECT store_or_channel, product_code, product_name, measure, before_qty, after_qty, difference
-          FROM dw.rpt_last_sync_changes
-         ORDER BY measure = 'online_available' DESC, product_code, store_or_channel, measure""")
-
-
-SCHEDULER = Path(__file__).with_name("sync_scheduler.py")
-SCHEDULER_LOG = Path("/tmp/pethaven_sync_scheduler.log")
-SCHEDULE_STATUS = """
-    SELECT scheduler_status, sync_interval, last_sync_at, last_sync_trigger,
-           time_since_sync, next_sync_at, products_out_of_date
-      FROM dw.rpt_online_staleness"""
-
-
-def _scheduler_state(conn) -> str:
-    _, rows = db.query(conn, "SELECT scheduler_status FROM dw.rpt_online_staleness")
-    conn.commit()
-    return rows[0][0]
-
-
-def cmd_scheduler(args) -> int:
-    """Start / stop / show the automatic sync (scripts/sync_scheduler.py)."""
-    conn = db.connect(args.database)
-    try:
-        state = _scheduler_state(conn)
-        if args.action == "start":
-            if state == "running":
-                print("The sync scheduler is already running.")
-            else:
-                command = [sys.executable, str(SCHEDULER), "--database", args.database]
-                if args.interval:
-                    command += ["--interval", str(args.interval)]
-                with open(SCHEDULER_LOG, "a", encoding="utf-8") as log:
-                    subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     start_new_session=True)
-                for _ in range(50):
-                    time.sleep(0.2)
-                    state = _scheduler_state(conn)
-                    if state == "running":
-                        break
-                if state != "running":
-                    print(f"The scheduler did not start; see {SCHEDULER_LOG}")
-                    return 1
-                print(f"Sync scheduler started (log: {SCHEDULER_LOG}).")
-        elif args.action == "stop":
-            if state != "running":
-                print(f"The sync scheduler is not running ({state}).")
-            else:
-                db.query(conn, """UPDATE online.sync_schedule SET status = 'stop_requested'
-                                   WHERE schedule_id = 1 AND status = 'running' RETURNING 1""")
-                conn.commit()
-                for _ in range(50):
-                    time.sleep(0.2)
-                    _, rows = db.query(conn, "SELECT status FROM online.sync_schedule")
-                    conn.commit()
-                    if rows and rows[0][0] == "stopped":
-                        break
-                print("Sync scheduler stopped. The website now changes only on a manual sync (demo.py sync).")
-        show(conn, "Automatic sync", SCHEDULE_STATUS)
-    finally:
-        conn.close()
-    return 0
-
-
 REPORTS = {
     "stock": ("Report 1: current stock by store (in-store vs reserved)", """
         SELECT store_name, product_code, product_name, in_store_quantity, reserved_quantity, total_on_hand, low_stock
           FROM dw.rpt_current_stock_by_store
          WHERE %(store)s IS NULL OR store_code = %(store)s
          ORDER BY store_code, product_code"""),
-    "staleness": ("Report 2: online staleness", "SELECT * FROM dw.rpt_online_staleness"),
-    "blocked": ("Report 3: items blocked at checkout (before payment)", """
+    "blocked": ("Report 2: items blocked at checkout (before payment)", """
         SELECT basket, attempted_at, product_code, product_name, quantity_in_bag, pickup_store,
-               website_showed, actual_combined_at_checkout, reason
+               actual_combined_at_checkout, reason
           FROM dw.rpt_checkout_blocked ORDER BY attempted_at"""),
-    "sales": ("Report 4: daily sales (in-store and online)", """
+    "sales": ("Report 3: daily sales (in-store and online)", """
         SELECT full_date, day_name, store_name, channel, category, units_sold, sales_value_at_current_price
           FROM dw.rpt_daily_sales ORDER BY full_date, store_name, channel, category"""),
-    "reservations": ("Report 5: click-and-collect order lines not yet collected", """
+    "reservations": ("Report 4: click-and-collect order lines not yet collected", """
         SELECT * FROM dw.rpt_open_reservations ORDER BY reserved_at, order_no, product_code"""),
-    "reconciliation": ("Report 6: warehouse vs store system (anything not matching)", """
+    "reconciliation": ("Report 5: warehouse vs store system (anything not matching)", """
         SELECT * FROM dw.rpt_reconciliation WHERE status <> 'match' ORDER BY store_no, item_no"""),
 }
 
@@ -383,11 +289,6 @@ def cmd_report(conn, args) -> None:
     for name in (REPORTS if args.which == "all" else [args.which]):
         title, sql = REPORTS[name]
         show(conn, title, sql, {"store": args.store} if name == "stock" else None)
-        if name == "staleness":
-            show(conn, "Report 2: changes made by the last sync", """
-                SELECT sync_id, run_at, store_or_channel, product_code, measure, before_qty, after_qty, difference
-                  FROM dw.rpt_last_sync_changes
-                 ORDER BY measure = 'online_available' DESC, product_code, store_or_channel, measure""")
         if name == "reconciliation":
             _, rows = db.query(conn, "SELECT count(*) FROM dw.rpt_reconciliation WHERE status = 'match'")
             print(f"({rows[0][0]} store/product pairs match)")
@@ -441,21 +342,13 @@ def main() -> int:
     p.add_argument("order_no", type=int); p.add_argument("--reason", default="Customer cancelled")
     p.set_defaults(func=cmd_cancel)
 
-    sub.add_parser("sync", help="run sync now").set_defaults(func=cmd_sync)
     sub.add_parser("etl", help="run one ETL pass").set_defaults(func=cmd_etl)
 
     p = sub.add_parser("add-item", help="add an item to the warehouse product list")
     p.add_argument("item_no")
     p.set_defaults(func=cmd_add_item)
 
-    p = sub.add_parser("scheduler", help="automatic sync: start / stop / status")
-    p.add_argument("action", choices=["start", "stop", "status"])
-    p.add_argument("--interval", type=int, help=f"seconds between syncs (default {db.SYNC_INTERVAL_SECONDS})")
-    p.add_argument("--database", default=db.DEMO_DATABASE, help=argparse.SUPPRESS)
-    p.set_defaults(func=cmd_scheduler, own_connection=True)
-
     sub.add_parser("codes", help="code look-up").set_defaults(func=cmd_codes)
-    sub.add_parser("online", help="website number vs real stock").set_defaults(func=cmd_online)
 
     p = sub.add_parser("report", help="show reports")
     p.add_argument("which", choices=[*REPORTS, "all"])
@@ -463,8 +356,6 @@ def main() -> int:
     p.set_defaults(func=cmd_report)
 
     args = parser.parse_args()
-    if getattr(args, "own_connection", False):
-        return args.func(args)
     conn = db.connect()
     try:
         args.func(conn, args)

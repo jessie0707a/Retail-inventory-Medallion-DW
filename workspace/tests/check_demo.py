@@ -61,7 +61,7 @@ def reserved(store: str, item: str) -> int:
 
 
 def online(item: str) -> int:
-    return one("SELECT available_quantity FROM online.online_stock WHERE item_no=%s", (item,))
+    return one("SELECT available_quantity FROM online.website_stock WHERE item_no=%s", (item,))
 
 
 def actual_total(item: str) -> int:
@@ -175,14 +175,15 @@ def main() -> int:
           one("SELECT count(DISTINCT source_code)::int FROM etl.store_xref WHERE store_code='S01'"))
     check("R2 barcode check digit enforced", "refused", _refused(
         "INSERT INTO store_ops.product VALUES ('P099','9300601001010','Bad barcode','Toys',1)"))
-    check("R12 dim_store = 5 stores + online", 6, one("SELECT count(*)::int FROM dw.dim_store"))
+    check("R12 dim_store = 5 physical stores", 5, one("SELECT count(*)::int FROM dw.dim_store"))
     check("R12 dim_product excludes P019 (not on the product list)", 18, one("SELECT count(*)::int FROM dw.dim_product"))
     check("R11 seed: items available at checkout are skipped with a reason", 9,
           one("SELECT count(*)::int FROM etl.stg_checkout_item WHERE load_status='skipped' AND note IS NOT NULL"))
     check("R13 seed: every fact traces to one loaded staging row", events(),
           one("SELECT count(*)::int FROM etl.v_staging WHERE load_status='loaded'"))
-    check("R16 seed: stale aquarium-kit bag blocked at checkout, Bondi", ("PetHaven Bondi", 7, 2),
-          tuple(db.query(conn, "SELECT pickup_store, website_showed, actual_combined_at_checkout "
+    check("R16 seed: 2 aquarium kits split across stores, blocked at checkout, Bondi",
+          ("PetHaven Bondi", 2, 2, "enough stock in total but no single store had enough"),
+          tuple(db.query(conn, "SELECT pickup_store, quantity_in_bag, actual_combined_at_checkout, reason "
                                "FROM dw.rpt_checkout_blocked")[1][0]))
     check("R16 seed: blocked bag created no order and held nothing", (0, "open"),
           (one("SELECT count(*)::int FROM online.web_order WHERE basket_id=5"),
@@ -199,8 +200,7 @@ def main() -> int:
     check("R21 seed: 3-item order 5 has 2 lines in transit and is not ready", (2, False),
           (one("SELECT count(*)::int FROM dw.rpt_open_reservations WHERE order_no='5' AND line_status='in transit'"),
            one("SELECT bool_and(order_ready) FROM dw.rpt_open_reservations WHERE order_no='5'")))
-    check("R17 nothing pending after initial sync", 0, one("SELECT pending_events::int FROM dw.rpt_online_staleness"))
-    check("R17 website equals real total (P001)", actual_total("P001"), online("P001"))
+    check("R6 website shows the live shelf total (P001)", actual_total("P001"), online("P001"))
     check("R19 warehouse reconciles with store system", 0, not_matching())
     check("R14 no rejected source rows", 0, one("SELECT count(*)::int FROM etl.v_data_quality"))
 
@@ -217,7 +217,7 @@ def main() -> int:
     check("R10 three store_sale facts loaded at once", 3, events() - n)
     check("R27 each sale fact traces to its receipt number",
           [f"STORE:receipt {receipt} line {i}" for i in (1, 2, 3)], new_refs(last))
-    check("R3 website number unchanged", before_online, online("P003"))
+    check("R3 website number drops at once", before_online - 2, online("P003"))
 
     print("\n-- Receipt with one item short is refused entirely")
     n, p3 = events(), in_store("S01", "P003")
@@ -240,7 +240,7 @@ def main() -> int:
           one("SELECT units FROM dw.fact_stock_event WHERE event_type='supplier_delivery' ORDER BY event_id DESC LIMIT 1"))
     check("R9 15:30 UTC yesterday is today in Sydney (date_key)", one("SELECT to_char(current_date,'YYYYMMDD')::int"),
           one("SELECT date_key FROM dw.fact_stock_event WHERE event_type='supplier_delivery' ORDER BY event_id DESC LIMIT 1"))
-    check("R4 website number unchanged", before_online, online("P001"))
+    check("R4 website number rises at once", before_online + 2 * upc, online("P001"))
 
     print("\n-- Online order held at the closest store")
     shown, last = online("P001"), max_event()
@@ -250,24 +250,18 @@ def main() -> int:
     check("R8 pickup = closest store, paid and held there", (True, "S01", ("available", "S01")),
           (order_no is not None, pickup, lines["P001"]))
     check("R6 website number lowered immediately", shown - 2, online("P001"))
-    check("R6 report shows the same website number", online("P001"),
-          one("SELECT online_shown FROM dw.rpt_online_vs_actual WHERE product_code='P001'"))
+    check("R6 website number equals the live shelf total", actual_total("P001"), online("P001"))
 
     print("\n-- Website shows 10, customer buys 7 -> website shows 3")
     for store in ("S01", "S02", "S04", "S05"):
         sell_all(store, "P006")
     sale("S03", {"P006": in_store("S03", "P006") - 10})
-    run("SELECT online.sync_website_stock()")
-    check("R17 website shows 10 after sync", 10, online("P006"))
-    check("R17 a sync run by hand is recorded as manual", "manual",
-          one("SELECT triggered_by FROM dw.sync_run ORDER BY sync_id DESC LIMIT 1"))
+    check("R6 website shows 10 as soon as the stores sell", 10, online("P006"))
     bag_a = bag("2067", {"P006": 7})                     # customer A: 7 in the bag, does not check out yet
     check("R6 adding to a bag does not change the website number", 10, online("P006"))
     _, order_no, _, lines = order("2067", {"P006": 7})   # customer B checks out first
     check("R6 order of 7 paid, held at Chatswood", (True, ("available", "S03")), (order_no is not None, lines["P006"]))
-    check("R6 website shows 3 before the next sync", 3, online("P006"))
-    check("R6 not counted as out of date", "matches",
-          one("SELECT status FROM dw.rpt_online_vs_actual WHERE product_code='P006'"))
+    check("R6 website shows 3 at once", 3, online("P006"))
     basket_id = run("SELECT online.create_basket('2067')")
     check("R7 cannot add 7 to the bag (website shows 3)", "refused",
           _refused("SELECT online.add_to_basket(%s, %s, 7)", (basket_id, "P006")))
@@ -276,6 +270,8 @@ def main() -> int:
           (None, ("unavailable", None), "open", 1, 3),
           (a_order, a_lines["P006"], one("SELECT status FROM online.basket WHERE basket_id=%s", (bag_a,)),
            one("SELECT count(*)::int FROM online.basket_item WHERE basket_id=%s", (bag_a,)), online("P006")))
+    check("R16 A's blocked item: sold out after it went in the bag", "sold out after it went in the bag",
+          one("SELECT reason FROM dw.rpt_checkout_blocked WHERE basket=%s", (f"basket {bag_a}",)))
 
     print("\n-- Pickup options: only stores holding an item; the customer chooses")
     basket_id = bag("2026", {"P018": 1, "P013": 1})
@@ -351,24 +347,25 @@ def main() -> int:
     shelf, shown = in_store("S04", "P009"), online("P009")
     store_step("cancel_order", order_no, "Check cancel")
     check("R5 cancellation: back on the shelf", shelf + 1, in_store("S04", "P009"))
-    check("R5 website not told until sync (understated)", (shown, "understated - lost sales risk"),
-          (online("P009"), one("SELECT status FROM dw.rpt_online_vs_actual WHERE product_code='P009'")))
+    check("R5 cancellation: the website shows the unit again at once", shown + 1, online("P009"))
 
-    print("\n-- Stale website number -> blocked at checkout, before payment")
+    print("\n-- Sold out after it went in the bag -> blocked at checkout, before payment")
+    basket_id = bag("2067", {"P017": 1})
+    check("R25 the item went in the bag while the stores had it", 1,
+          one("SELECT count(*)::int FROM online.basket_item WHERE basket_id=%s", (basket_id,)))
     for store in ("S01", "S02", "S03", "S04", "S05"):
         sell_all(store, "P017")
-    shown = online("P017")
+    check("R6 the website shows the sell-out at once", 0, online("P017"))
     last = max_event()
-    basket_id, order_no, _, _ = order("2067", {"P017": 1})
+    order_no, _, _ = checkout(basket_id)
     attempt = one("SELECT max(attempt_no) FROM online.checkout_attempt WHERE basket_id=%s", (basket_id,))
-    check("R16 website still showed stock, so the item went in the bag", True, shown >= 1)
     check("R27 a blocked checkout has no order ID; it traces to the checkout attempt",
           [f"ONLINE:checkout attempt {attempt} item P017"], new_refs(last))
     check("R23 checkout blocked: no order, no payment", None, order_no)
     check("R16 checkout_blocked fact at the pickup store (Chatswood)", "S03",
           one("SELECT s.store_code FROM dw.fact_stock_event f JOIN dw.dim_store s USING (store_key) "
               "WHERE f.order_ref=%s AND f.event_type='checkout_blocked'", (f"basket {basket_id}",)))
-    check("R16 report reason", "stock sold since the last refresh - website number was out of date",
+    check("R16 report reason", "sold out after it went in the bag",
           one("SELECT reason FROM dw.rpt_checkout_blocked WHERE basket=%s", (f"basket {basket_id}",)))
 
     print("\n-- More than the website shows cannot go in the bag")
@@ -390,7 +387,6 @@ def main() -> int:
           one("SELECT bool_and(reject_reason LIKE 'Unknown item P019%') FROM etl.v_data_quality"))
     check("R19 reconciliation flags the gap", "not in warehouse - unknown item",
           one("SELECT status FROM dw.rpt_reconciliation WHERE item_no='P019'"))
-    check("R14 staleness report counts it", 2, one("SELECT source_rows_not_loaded::int FROM dw.rpt_online_staleness"))
     check("R14 an item not in the store catalogue cannot be added", "refused", _refused("SELECT etl.add_item('P999')"))
     run("SELECT etl.add_item('P019'), 1")
     check("R14 an item cannot be added twice", "refused", _refused("SELECT etl.add_item('P019')"))
@@ -422,25 +418,13 @@ def main() -> int:
     check("R26 overdue counts from when the whole order is ready: only ready orders are cancelled, order 5 is kept",
           (ready_orders, 3), (later, kept))
 
-    print("\n-- Run sync")
-    pending = one("SELECT pending_events::int FROM dw.rpt_online_staleness")
-    sync_no = run("SELECT online.sync_website_stock()")
-    sync_id = one("SELECT sync_id FROM dw.sync_run WHERE source_sync_no=%s", (sync_no,))
-    check("R17 the sync set the website from the store system's shelf totals", 0,
-          one("""SELECT count(*)::int FROM online.online_stock s
-                  LEFT JOIN store_ops.shelf_totals() t ON t.item_no = s.item_no
-                 WHERE s.available_quantity <> coalesce(t.in_store_total, 0)"""))
-    check("R17 the warehouse recorded the sync (lineage to the online sync log)", True, sync_id is not None)
-    check("R17 events processed = events pending", pending,
-          one("SELECT events_processed FROM dw.sync_run WHERE sync_id=%s", (sync_id,)))
-    check("R17 nothing pending after sync", 0, one("SELECT pending_events::int FROM dw.rpt_online_staleness"))
-    for product in ("P001", "P009", "P016", "P017", "P018"):
-        check(f"R17 website corrected ({product})", actual_total(product), online(product))
-    check("R17 P017 before/after logged", (shown, 0),
-          tuple(db.query(conn, "SELECT before_qty, after_qty FROM dw.rpt_last_sync_changes "
-                               "WHERE product_code='P017' AND measure='online_available'")[1][0]))
-    check("R17 all products match", 0, one("SELECT products_out_of_date::int FROM dw.rpt_online_staleness"))
-    check("R19 sync reconciliation", 0, one("SELECT store_mismatches FROM dw.sync_run WHERE sync_id=%s", (sync_id,)))
+    print("\n-- Final reconciliation")
+    check("R6 website number = combined available stock in the warehouse, every product sold online", 0,
+          one("""SELECT count(*)::int FROM online.website_stock w
+                  JOIN dw.dim_product p ON p.product_code = w.item_no
+                  LEFT JOIN (SELECT product_key, sum(quantity_change) AS q FROM dw.fact_stock_event
+                              GROUP BY product_key) f ON f.product_key = p.product_key
+                 WHERE w.available_quantity <> coalesce(f.q, 0)"""))
     check("R19 warehouse reconciles with store system", 0, not_matching())
     check("R13 every fact traces to one loaded staging row", events(),
           one("SELECT count(*)::int FROM etl.v_staging WHERE load_status='loaded'"))

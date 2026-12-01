@@ -28,11 +28,6 @@ MANAGED_DATABASES = {DEMO_DATABASE, CHECK_DATABASE}
 LOCAL_LAB_HOSTS = {"postgres", "localhost", "127.0.0.1"}
 SYDNEY = "Australia/Sydney"
 
-# How often the website stock sync runs (scripts/sync_scheduler.py). This is
-# the only place the interval is set. The scheduler records the value it uses
-# in online.sync_schedule, so the reports and the dashboard can show it.
-SYNC_INTERVAL_SECONDS = 180
-
 # Applied in this order by build_database().
 SQL_FILES = [
     "01_schemas.sql",
@@ -41,8 +36,7 @@ SQL_FILES = [
     "04_online.sql",
     "05_warehouse.sql",
     "06_etl.sql",
-    "07_sync.sql",
-    "08_reports.sql",
+    "07_reports.sql",
     "seed/01_reference_data.sql",
     "seed/02_business_history.sql",
 ]

@@ -1,10 +1,10 @@
 -- =============================================================================
 -- 05_warehouse.sql
--- Purpose: The integrated data warehouse (star schema plus online sync log).
+-- Purpose: The integrated data warehouse (star schema).
 -- Design ref: docs/Architecture_and_Data_Model.md section 6.
 -- Prerequisites: 01_schemas.sql.
 -- Outputs: dim_product, dim_store, dim_date (populated), fact_stock_event,
---          sync_run, sync_change, indexes.
+--          indexes.
 -- Keys: every dimension has a warehouse surrogate key (integer) and a
 --       business code. dim_product.product_code IS the item number (P001),
 --       which all three source systems share. dim_store.store_code (S01)
@@ -34,10 +34,10 @@ CREATE TABLE dw.dim_store (
     postcode    text,
     CONSTRAINT pk_dim_store PRIMARY KEY (store_key),
     CONSTRAINT uq_dim_store_code UNIQUE (store_code),
-    CONSTRAINT ck_dim_store_channel CHECK (channel IN ('physical', 'online'))
+    CONSTRAINT ck_dim_store_channel CHECK (channel = 'physical')
 );
 COMMENT ON TABLE dw.dim_store IS
-'Conformed store dimension: the 5 physical stores (S01-S05) plus ONLINE for the online channel. Stock events always belong to a physical store; ONLINE labels the website number in the sync log.';
+'Conformed store dimension: the 5 physical stores (S01-S05). Stock events always belong to a physical store; online orders are credited to the pickup store (fact_stock_event.pickup_store_key).';
 
 CREATE TABLE dw.dim_date (
     date_key      integer NOT NULL,
@@ -107,7 +107,7 @@ CREATE TABLE dw.fact_stock_event (
     )
 );
 COMMENT ON TABLE dw.fact_stock_event IS
-'Grain: one stock-changing event for one product at one physical store. Transaction fact table and the single history that every report and the sync read from. Summing quantity_change / reserved_change per store and product gives that store''s in-store / reserved stock.';
+'Grain: one stock-changing event for one product at one physical store. Transaction fact table and the single history that every report reads from. Summing quantity_change / reserved_change per store and product gives that store''s in-store / reserved stock.';
 COMMENT ON COLUMN dw.fact_stock_event.event_type IS 'store_sale, supplier_delivery, reservation, transfer_out, transfer_in, collection, cancellation or checkout_blocked.';
 COMMENT ON COLUMN dw.fact_stock_event.quantity_change IS 'Signed change to in-store (shelf) stock.';
 COMMENT ON COLUMN dw.fact_stock_event.reserved_change IS 'Signed change to reserved stock (held for an online order, at the pickup store or waiting to be sent there). Units in transit between stores are in no store.';
@@ -122,41 +122,3 @@ CREATE INDEX ix_fact_product_store ON dw.fact_stock_event (product_key, store_ke
 CREATE INDEX ix_fact_date ON dw.fact_stock_event (date_key);
 CREATE INDEX ix_fact_type ON dw.fact_stock_event (event_type);
 CREATE INDEX ix_fact_order_ref ON dw.fact_stock_event (order_ref) WHERE order_ref IS NOT NULL;
-
-CREATE TABLE dw.sync_run (
-    sync_id           integer     GENERATED ALWAYS AS IDENTITY,
-    source_sync_no    bigint      NOT NULL,
-    run_at            timestamptz NOT NULL,
-    triggered_by      text        NOT NULL,
-    from_event_id     bigint      NOT NULL,
-    to_event_id       bigint      NOT NULL,
-    events_processed  integer     NOT NULL,
-    numbers_changed   integer     NOT NULL,
-    store_mismatches  integer     NOT NULL,
-    CONSTRAINT pk_sync_run PRIMARY KEY (sync_id),
-    CONSTRAINT uq_sync_run_source UNIQUE (source_sync_no),
-    CONSTRAINT ck_sync_run_window CHECK (to_event_id >= from_event_id)
-);
-COMMENT ON TABLE dw.sync_run IS
-'Warehouse record of one website stock sync (run by the online store, online.sync_website_stock). The stock events between this sync and the previous one are from_event_id < event_id <= to_event_id. Analytical only: the warehouse does not set the website number.';
-COMMENT ON COLUMN dw.sync_run.source_sync_no IS 'Lineage: online.stock_sync.sync_no.';
-COMMENT ON COLUMN dw.sync_run.triggered_by IS 'scheduled (the sync scheduler), manual ("run sync now") or seed (sample data).';
-COMMENT ON COLUMN dw.sync_run.numbers_changed IS 'Store and online numbers this sync changed (rows in sync_change with changed = true).';
-COMMENT ON COLUMN dw.sync_run.store_mismatches IS 'Reconciliation: store/product pairs where the warehouse differs from the live store system (see dw.rpt_reconciliation). Expected 0.';
-
-CREATE TABLE dw.sync_change (
-    sync_id      integer NOT NULL,
-    product_key  integer NOT NULL,
-    store_key    integer NOT NULL,
-    measure      text    NOT NULL,
-    before_qty   integer NOT NULL,
-    after_qty    integer NOT NULL,
-    changed      boolean GENERATED ALWAYS AS (before_qty <> after_qty) STORED,
-    CONSTRAINT pk_sync_change PRIMARY KEY (sync_id, product_key, store_key, measure),
-    CONSTRAINT fk_sync_change_run FOREIGN KEY (sync_id) REFERENCES dw.sync_run (sync_id),
-    CONSTRAINT fk_sync_change_product FOREIGN KEY (product_key) REFERENCES dw.dim_product (product_key),
-    CONSTRAINT fk_sync_change_store FOREIGN KEY (store_key) REFERENCES dw.dim_store (store_key),
-    CONSTRAINT ck_sync_change_measure CHECK (measure IN ('in_store', 'reserved', 'online_available'))
-);
-COMMENT ON TABLE dw.sync_change IS
-'Before/after of each number around a sync. online_available = the website number before and after (from the online store''s sync log); in_store / reserved = store totals that changed since the previous sync, from the warehouse history.';

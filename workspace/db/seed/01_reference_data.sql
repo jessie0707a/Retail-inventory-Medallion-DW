@@ -98,13 +98,10 @@ INSERT INTO supply.item (item_no, item_description, supplier_id, gtin14, units_p
 SELECT item_no, upper(description), supplier_id, '0' || barcode, units_per_carton FROM seed_product;
 
 -- ---------------------------------------------------------------------------
--- Source 3: online store (website numbers start at 0 until the first sync)
+-- Source 3: online store (the website reads stock live from the store system)
 -- ---------------------------------------------------------------------------
 INSERT INTO online.product (item_no, title, web_price)
 SELECT item_no, web_title, price FROM seed_product WHERE web_title IS NOT NULL;
-
-INSERT INTO online.online_stock (item_no, available_quantity, last_synced_at)
-SELECT item_no, 0, NULL FROM online.product;
 
 INSERT INTO online.collection_point (cp_code, cp_name, latitude, longitude, store_no)
 SELECT cp_code, 'Click & Collect - ' || suburb, latitude, longitude, store_no FROM seed_store;

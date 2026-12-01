@@ -297,7 +297,7 @@ export default {
         actions: h("div", { class: "legend" },
           h("span", {}, h("i", { class: "swatch", style: "background:var(--chart-warehouse)" }), "Available"),
           h("span", {}, h("i", { class: "swatch", style: "background:var(--chart-reserved)" }), "Reserved"),
-          h("span", {}, h("i", { class: "swatch", style: "background:var(--chart-website)" }), "Sold")),
+          h("span", {}, h("i", { class: "swatch", style: "background:var(--chart-sold)" }), "Sold")),
         body: list.length ? h("div", { class: "card-body" }, h("div", { class: "bars" }, shown.map((p) =>
           // Selecting a product narrows the stock table below to it.
           h("button", { class: "bar-row", type: "button", "aria-pressed": String(params.q === p.name), "data-fk": `sv-${p.code}`,

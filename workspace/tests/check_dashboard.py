@@ -88,13 +88,6 @@ def main() -> int:
     s, r = get("/health")
     check("D1 health reports the check database", (200, "pethaven_check"), (s, r["data"]["database"]))
 
-    s, r = get("/website-stock")
-    view = {row[0]: (row[1], row[2], row[3]) for row in sql(
-        "SELECT product_code, online_shown, actual_in_store, overstated_by FROM dw.rpt_online_vs_actual")}
-    api = {x["product_code"]: (x["online_shown"], x["actual_in_store"], x["difference"]) for x in r["data"]["comparison"]}
-    check("D1 website comparison equals dw.rpt_online_vs_actual", view, api)
-    check("D1 website comparison scope is stated", True, "five stores" in (r["meta"]["scope"] or ""))
-
     s, r = get("/stock")
     view = sql("SELECT count(*), sum(in_store_quantity), sum(reserved_quantity) FROM dw.rpt_current_stock_by_store")[0]
     rows = r["data"]["rows"]
@@ -103,11 +96,11 @@ def main() -> int:
     per_store = {}
     for x in rows:
         per_store[x["store_name"]] = per_store.get(x["store_name"], 0) + x["sold_7_days"]
-    check("D1 units sold per store (7 days) add up to Report 4, dw.rpt_daily_sales",
+    check("D1 units sold per store (7 days) add up to Report 3, dw.rpt_daily_sales",
           {n: int(u) for n, u in sql("""SELECT store_name, sum(units_sold) FROM dw.rpt_daily_sales
                                           WHERE full_date > current_date - 7 GROUP BY store_name""") if u},
           {n: u for n, u in per_store.items() if u})
-    check("D1 Report 4 per product (dw.rpt_product_sales) adds up to Report 4 by category (units, value)",
+    check("D1 Report 3 per product (dw.rpt_product_sales) adds up to Report 3 by category (units, value)",
           tuple(float(x) for x in sql("""SELECT sum(units_sold), sum(sales_value_at_current_price) FROM dw.rpt_daily_sales""")[0]),
           tuple(float(x) for x in sql("""SELECT sum(units_sold), sum(sales_value_at_current_price) FROM dw.rpt_product_sales""")[0]))
     s2, r2 = get("/stock?from=2020-01-01&to=2020-01-02")
@@ -125,10 +118,11 @@ def main() -> int:
 
     s, o = get("/overview")
     ov = o["data"]
-    check("D8 overview: website accuracy equals dw.rpt_online_vs_actual",
-          (sql("SELECT count(*) FROM dw.rpt_online_vs_actual")[0][0],
-           sql("SELECT count(*) FROM dw.rpt_online_vs_actual WHERE status <> 'matches'")[0][0]),
-          (ov["website"]["products"], ov["website"]["out_of_date"]))
+    check("D8 overview: data quality equals dw.rpt_reconciliation and etl.v_data_quality",
+          (sql("SELECT count(*) FROM dw.rpt_reconciliation")[0][0],
+           sql("SELECT count(*) FROM dw.rpt_reconciliation WHERE status = 'match'")[0][0],
+           sql("SELECT count(*) FROM etl.v_data_quality")[0][0]),
+          (ov["quality"]["compared_pairs"], ov["quality"]["matching_pairs"], ov["quality"]["rejected_rows"]))
     sales = {ch: (int(u), float(v)) for ch, u, v in sql("""
         SELECT channel, sum(units_sold), sum(sales_value_at_current_price)
           FROM dw.rpt_daily_sales WHERE full_date > current_date - 7 GROUP BY channel""")}
@@ -163,21 +157,20 @@ def main() -> int:
                 FROM dw.dim_store s WHERE s.channel = 'physical'""") if r[1] or r[2]},
           {x["store_code"]: (x["out_of_stock"], x["overdue_orders"]) for x in ov["stores"]
            if x["out_of_stock"] or x["overdue_orders"]})
-    check("D8 overview: scheduler state comes from the staleness report",
-          sql("SELECT scheduler_status FROM dw.rpt_online_staleness")[0][0], ov["sync"]["scheduler_status"])
 
     # --- 2. validation and refusals ------------------------------------------------
     check("D2 bad product code is refused", 400, get("/stock/events?product=P001;drop")[0])
     check("D2 missing attempt is 404", 404, get("/checkout/attempts/999999")[0])
     check("D2 unknown endpoint is 404", 404, get("/nope")[0])
-    check("D2 the dashboard is read-only (POST is 405)", 405, post("/sync")[0])
+    check("D2 the dashboard is read-only (POST is 405)", 405, post("/stock")[0])
 
     # --- 3. sale and supplier delivery reach the reports ----------------------------
-    before = {x["product_code"]: x for x in get("/website-stock")[1]["data"]["comparison"]}["P001"]
+    def s01_p001():
+        return next(x for x in get("/stock")[1]["data"]["rows"] if x["store_code"] == "S01" and x["product_code"] == "P001")
+    before = s01_p001()
     sale_no = write("SELECT store_ops.record_sale('101', ARRAY['P001'], ARRAY[1])")[0][0]
-    after = {x["product_code"]: x for x in get("/website-stock")[1]["data"]["comparison"]}["P001"]
-    check("D3 sale leaves the website number unchanged", before["online_shown"], after["online_shown"])
-    check("D3 sale lowers warehouse available by 1", before["actual_in_store"] - 1, after["actual_in_store"])
+    after = s01_p001()
+    check("D3 sale lowers warehouse available at S01 by 1 at once", before["available"] - 1, after["available"])
     s, e = get("/stock/events?product=P001&store=S01&limit=1")
     check("D5 the newest S01 event traces to its receipt number", f"STORE:receipt {sale_no} line 1",
           e["data"]["rows"][0]["source_ref"])
@@ -191,22 +184,21 @@ def main() -> int:
     check("D6 history date filter includes the event on its Sydney date", True, ev in [x["event_id"] for x in e["data"]["rows"]])
 
     # --- 4. blocked checkout: report and source record --------------------------------
-    for store_no, qty in sql("""SELECT store_no, in_store_quantity FROM store_ops.store_stock
-                                 WHERE item_no = 'P018' AND in_store_quantity > 0 ORDER BY store_no"""):
-        write("SELECT store_ops.record_sale(%s, ARRAY['P018'], ARRAY[%s])", (store_no, qty))
-    p018 = {x["product_code"]: x for x in get("/website-stock")[1]["data"]["comparison"]}["P018"]
-    check("D4 after the sell-out the website shows P018 too high", (0, True),
-          (p018["actual_in_store"], p018["difference"] > 0))
-
+    # The customer adds the last aquarium kits to the bag; the stores sell them
+    # before the customer checks out.
     orders_before = sql("SELECT count(*) FROM online.web_order")[0][0]
     bag = write("SELECT online.create_basket('2026')")[0][0]
     write("SELECT online.add_to_basket(%s, 'P018', 1), 1", (bag,))
+    for store_no, qty in sql("""SELECT store_no, in_store_quantity FROM store_ops.store_stock
+                                 WHERE item_no = 'P018' AND in_store_quantity > 0 ORDER BY store_no"""):
+        write("SELECT store_ops.record_sale(%s, ARRAY['P018'], ARRAY[%s])", (store_no, qty))
     check("D4 checkout is blocked (no order)", None, write("SELECT online.checkout(%s, NULL)", (bag,))[0][0])
     first_attempt = str(sql("SELECT max(attempt_no) FROM online.checkout_attempt WHERE basket_id = %s", (bag,))[0][0])
     check("D4 blocked checkout creates no order", orders_before, sql("SELECT count(*) FROM online.web_order")[0][0])
     blocked = [x for x in get("/checkout/blocked")[1]["data"]["rows"] if x["attempt_no"] == first_attempt]
-    check("D4 blocked item appears in Report 3 with its attempt", (1, "P018"),
-          (len(blocked), blocked[0]["product_code"] if blocked else None))
+    check("D4 blocked item appears in Report 2 with its attempt and reason", (1, "P018", "sold_out", 0),
+          (len(blocked), blocked[0]["product_code"] if blocked else None,
+           blocked[0]["reason_code"] if blocked else None, blocked[0]["combined_available_then"] if blocked else None))
     s, a = get(f"/checkout/attempts/{first_attempt}")
     check("D4 source attempt shows no order and an open bag", ("blocked", None, "open"),
           (a["data"]["attempt"]["outcome"], a["data"]["attempt"]["order_no"], a["data"]["attempt"]["basket_status"]))
@@ -216,32 +208,6 @@ def main() -> int:
     s, o = get("/reservations")
     check("D4 the paid retry's lines are in the open reservations",
           sql("SELECT count(*) FROM dw.rpt_open_reservations")[0][0], len(o["data"]["rows"]))
-
-    # --- sync ---------------------------------------------------------------------
-    sched = get("/status")[1]["data"]["schedule"]
-    check("D7 status reports the automatic sync (not started in the check database)",
-          ("never started", None), (sched["scheduler_status"], sched["interval_seconds"]))
-    write("SELECT online.sync_website_stock(now(), 'manual')")
-    s, y = get("/sync/latest")
-    check("D7 the latest sync is the manual one", "manual", y["data"]["run"]["triggered_by"])
-    changes = {x["product_code"]: (x["before_qty"], x["after_qty"]) for x in y["data"]["website_changes"]}
-    check("D1 sync corrects P018 to zero", 0, changes.get("P018", (None, None))[1])
-    check("D1 latest sync lists only website corrections as website changes", True,
-          all(x["measure"] == "online_available" for x in y["data"]["website_changes"]))
-    check("D1 website change count comes from filtered rows, not numbers_changed",
-          sql("SELECT count(*) FROM dw.sync_change WHERE changed AND measure = 'online_available' AND sync_id = %s",
-              (y["data"]["run"]["sync_id"],))[0][0], len(y["data"]["website_changes"]))
-    check("D1 store balance changes are separate", True,
-          all(x["measure"] in ("in_store", "reserved") for x in y["data"]["store_changes"]))
-    hist = get("/website-stock")[1]["data"]["history"]
-    check("D1 refresh history equals dw.rpt_refresh_history, newest first",
-          [tuple(x) for x in sql("""SELECT sync_id, website_numbers_corrected, units_overstated
-                                      FROM dw.rpt_refresh_history ORDER BY sync_id DESC LIMIT 10""")],
-          [(x["sync_id"], x["website_numbers_corrected"], x["units_overstated"]) for x in hist])
-    check("D1 the newest refresh in the history is the manual one, with the same corrections as the last refresh",
-          ("manual", len(y["data"]["website_changes"])), (hist[0]["triggered_by"], hist[0]["website_numbers_corrected"]))
-    check("D8 after the sync the overview shows no wrong website numbers", 0,
-          get("/overview")[1]["data"]["website"]["out_of_date"])
 
     # --- 5. unknown item: the shared data warning --------------------------------------
     write("SELECT supply.record_supplier_delivery('NSW-PARRA', 'SUP-02', 'PO-DASH-1', ARRAY['P019'], ARRAY[2])")

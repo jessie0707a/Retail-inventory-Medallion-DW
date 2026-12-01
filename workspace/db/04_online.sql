@@ -7,15 +7,12 @@
 -- Identifiers: item_no ('P001'), the item number shared by all three
 --   systems; cp_code ('CP-PARRAMATTA'), this system's own store code;
 --   basket_id. Transaction ID: order_no, the order ID.
--- Outputs: product, online_stock (combined quantity, refreshed by the sync),
---          collection_point, postcode_location, basket + basket_item,
---          checkout_attempt + checkout_attempt_item, web_order +
+-- Outputs: product, website_stock (live combined quantity, read from the
+--          store system), collection_point, postcode_location, basket +
+--          basket_item, checkout_attempt + checkout_attempt_item, web_order +
 --          web_order_line, and create_basket(), add_to_basket(),
 --          remove_from_basket(), pickup_options(), checkout(),
---          place_online_order() (shortcut), stock_sync + stock_sync_line,
---          sync_website_stock() (run by the scheduler every
---          SYNC_INTERVAL_SECONDS, or by hand: "run sync now") and
---          sync_schedule (the scheduler's registration and heartbeat).
+--          place_online_order() (shortcut).
 -- =============================================================================
 
 CREATE TABLE online.product (
@@ -28,16 +25,16 @@ CREATE TABLE online.product (
 COMMENT ON TABLE online.product IS 'Web catalogue. Titles are written for the website and differ from store descriptions.';
 COMMENT ON COLUMN online.product.item_no IS 'Item number: the same in the store system, the supplier delivery system and the online store.';
 
-CREATE TABLE online.online_stock (
-    item_no             text        NOT NULL,
-    available_quantity  integer     NOT NULL DEFAULT 0,
-    last_synced_at      timestamptz,
-    CONSTRAINT pk_online_stock PRIMARY KEY (item_no),
-    CONSTRAINT fk_online_stock_product FOREIGN KEY (item_no) REFERENCES online.product (item_no),
-    CONSTRAINT ck_online_stock_available CHECK (available_quantity >= 0)
-);
-COMMENT ON TABLE online.online_stock IS
-'What the website shows: one combined quantity per product for all five stores. Lowered immediately by the website''s own paid orders; otherwise only online.sync_website_stock() changes it (from the store system''s shelf totals), so in-store sales, supplier deliveries and store-side cancellations leave it stale until the next sync.';
+-- What the website shows: one combined quantity per product for all five
+-- stores, read live from the store system (store_ops.shelf_totals), so every
+-- in-store sale, supplier delivery, order and cancellation shows at once.
+CREATE VIEW online.website_stock AS
+SELECT p.item_no,
+       coalesce(t.in_store_total, 0) AS available_quantity
+  FROM online.product p
+  LEFT JOIN store_ops.shelf_totals() t ON t.item_no = p.item_no;
+COMMENT ON VIEW online.website_stock IS
+'What the website shows: one combined quantity per product sold online, the live shelf total of all five stores from the store system. Reserved units are not counted.';
 
 CREATE TABLE online.collection_point (
     cp_code     text         NOT NULL,
@@ -87,7 +84,7 @@ CREATE TABLE online.basket_item (
     CONSTRAINT fk_basket_item_product FOREIGN KEY (item_no) REFERENCES online.product (item_no),
     CONSTRAINT ck_basket_item_quantity CHECK (quantity > 0)
 );
-COMMENT ON TABLE online.basket_item IS 'One product in a bag. website_qty_at_add = the (possibly stale) website number the customer saw when adding it.';
+COMMENT ON TABLE online.basket_item IS 'One product in a bag. website_qty_at_add = the live stock number the website showed when the customer added it.';
 
 -- -----------------------------------------------------------------------------
 -- Checkout attempts: the real stock check, BEFORE payment.
@@ -193,8 +190,9 @@ END;
 $$;
 
 -- Add (or change the quantity of) an item. The product page only lets the
--- customer add what the website number says is in stock, and that number
--- may be stale. Example: SELECT online.add_to_basket(1, 'P001', 2);
+-- customer add what the stores have on their shelves right now (the live
+-- website number). Nothing is held, so the stock can still be sold before
+-- checkout. Example: SELECT online.add_to_basket(1, 'P001', 2);
 CREATE FUNCTION online.add_to_basket(
     p_basket_id bigint, p_item_no text, p_quantity integer, p_at timestamptz DEFAULT now()
 ) RETURNS void
@@ -208,12 +206,12 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM online.basket WHERE basket_id = p_basket_id AND status = 'open') THEN
         RAISE EXCEPTION 'Basket % is not open', p_basket_id;
     END IF;
-    SELECT available_quantity INTO v_shown FROM online.online_stock WHERE item_no = p_item_no;
+    SELECT available_quantity INTO v_shown FROM online.website_stock WHERE item_no = p_item_no;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Item % is not sold online', p_item_no;
     END IF;
     IF v_shown < p_quantity THEN
-        RAISE EXCEPTION 'Website shows only % of % in stock', v_shown, p_item_no;
+        RAISE EXCEPTION 'Only % of % in stock', v_shown, p_item_no;
     END IF;
 
     INSERT INTO online.basket_item (basket_id, item_no, quantity, website_qty_at_add, added_at)
@@ -299,8 +297,8 @@ $$;
 --      open (bags never expire) for the customer to edit and try again.
 --   4. Otherwise -> payment taken, order created, every item held at its
 --      supplying store (store_ops.reserve_stock; items from another store are
---      later transferred to the pickup store), website number lowered. The
---      website number changes only here, never when items go into a bag.
+--      later transferred to the pickup store). Held units leave the shelf, so
+--      the live website number drops at once. A bag holds nothing.
 -- Returns the order ID (order_no), or NULL when blocked.
 -- Examples: SELECT online.checkout(9);                       -- top option
 --           SELECT online.checkout(9, 'CP-CHATSWOOD');       -- customer's choice
@@ -361,11 +359,6 @@ BEGIN
      WHERE pk.cp_code = v_pickup_cp
      GROUP BY pk.store_no;
 
-    PERFORM 1 FROM online.online_stock s
-      JOIN online.basket_item i ON i.item_no = s.item_no AND i.basket_id = p_basket_id
-     ORDER BY s.item_no
-       FOR UPDATE OF s;
-
     INSERT INTO online.checkout_attempt (basket_id, pickup_cp_code, attempted_at, outcome)
     VALUES (p_basket_id, v_pickup_cp, p_at, 'checking')
     RETURNING attempt_no INTO v_attempt_no;
@@ -374,7 +367,7 @@ BEGIN
     FOR v_item IN
         SELECT i.item_no, i.quantity, s.available_quantity AS shown
           FROM online.basket_item i
-          JOIN online.online_stock s ON s.item_no = i.item_no
+          JOIN online.website_stock s ON s.item_no = i.item_no
          WHERE i.basket_id = p_basket_id
          ORDER BY i.item_no
     LOOP
@@ -419,10 +412,6 @@ BEGIN
         VALUES
             (v_order_no, v_line_no, v_item.item_no, v_item.quantity, v_item.website_qty_shown,
              v_item.source_cp_code, v_res_no);
-        -- The website deducts its own sale immediately (never below zero).
-        UPDATE online.online_stock
-           SET available_quantity = greatest(available_quantity - v_item.quantity, 0)
-         WHERE item_no = v_item.item_no;
     END LOOP;
 
     UPDATE online.checkout_attempt SET outcome = 'paid', order_no = v_order_no WHERE attempt_no = v_attempt_no;
@@ -471,98 +460,4 @@ CREATE FUNCTION online.place_online_order(
 ) RETURNS bigint
 LANGUAGE sql AS $$
     SELECT online.place_online_order(p_postcode, ARRAY[p_item_no], ARRAY[p_quantity], p_ordered_at);
-$$;
-
-
--- -----------------------------------------------------------------------------
--- Website stock sync (operational).
--- The website asks the store system for the real shelf totals and replaces
--- its own numbers with them. It runs every SYNC_INTERVAL_SECONDS (180) from
--- the scheduler (scripts/sync_scheduler.py), and can also be run by hand
--- ("run sync now"). The data warehouse is NOT involved in setting the
--- number; it only receives a copy of the sync log for reporting.
--- -----------------------------------------------------------------------------
-CREATE TABLE online.stock_sync (
-    sync_no           bigint      GENERATED ALWAYS AS IDENTITY,
-    run_at            timestamptz NOT NULL,
-    triggered_by      text        NOT NULL DEFAULT 'manual',
-    status            text        NOT NULL DEFAULT 'running',
-    products_changed  integer,
-    CONSTRAINT pk_stock_sync PRIMARY KEY (sync_no),
-    CONSTRAINT ck_stock_sync_trigger CHECK (triggered_by IN ('scheduled', 'manual', 'seed')),
-    CONSTRAINT ck_stock_sync_status CHECK (status IN ('running', 'done'))
-);
-COMMENT ON TABLE online.stock_sync IS 'One run of the website stock sync (the online store''s own log).';
-COMMENT ON COLUMN online.stock_sync.triggered_by IS 'scheduled = the sync scheduler; manual = "run sync now"; seed = the sample data.';
-
-CREATE TABLE online.stock_sync_line (
-    sync_no     bigint  NOT NULL,
-    item_no     text    NOT NULL,
-    before_qty  integer NOT NULL,
-    after_qty   integer NOT NULL,
-    CONSTRAINT pk_stock_sync_line PRIMARY KEY (sync_no, item_no),
-    CONSTRAINT fk_stock_sync_line_sync FOREIGN KEY (sync_no) REFERENCES online.stock_sync (sync_no),
-    CONSTRAINT fk_stock_sync_line_product FOREIGN KEY (item_no) REFERENCES online.product (item_no)
-);
-COMMENT ON TABLE online.stock_sync_line IS 'Website number for one product before and after a sync.';
-
--- The scheduler registers here while it runs. The interval is set in the
--- scheduler's configuration (SYNC_INTERVAL_SECONDS in scripts/pethaven_db.py);
--- this row only records the value in use, so reports and the dashboard can
--- show it. Nothing in SQL decides when a sync runs.
-CREATE TABLE online.sync_schedule (
-    schedule_id       integer     NOT NULL DEFAULT 1,
-    interval_seconds  integer     NOT NULL,
-    status            text        NOT NULL,
-    started_at        timestamptz NOT NULL,
-    heartbeat_at      timestamptz NOT NULL,
-    next_sync_at      timestamptz,
-    stopped_at        timestamptz,
-    CONSTRAINT pk_sync_schedule PRIMARY KEY (schedule_id),
-    CONSTRAINT ck_sync_schedule_single CHECK (schedule_id = 1),
-    CONSTRAINT ck_sync_schedule_interval CHECK (interval_seconds > 0),
-    CONSTRAINT ck_sync_schedule_status CHECK (status IN ('running', 'stop_requested', 'stopped'))
-);
-COMMENT ON TABLE online.sync_schedule IS
-'The sync scheduler''s registration: the interval it uses, when it started, its heartbeat (refreshed every few seconds) and when the next sync is due. stop_requested asks it to stop. Empty if the scheduler has never run on this database.';
-
--- Example: SELECT online.sync_website_stock();
--- p_at lets the seed script record a sync in the past; p_triggered_by says
--- who started it (the scheduler passes 'scheduled').
-CREATE FUNCTION online.sync_website_stock(
-    p_at            timestamptz DEFAULT now(),
-    p_triggered_by  text        DEFAULT 'manual'
-) RETURNS bigint
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_sync_no bigint;
-BEGIN
-    -- Hold checkouts on these numbers until the sync is done.
-    PERFORM 1 FROM online.online_stock ORDER BY item_no FOR UPDATE;
-
-    INSERT INTO online.stock_sync (run_at, triggered_by) VALUES (p_at, p_triggered_by)
-    RETURNING sync_no INTO v_sync_no;
-
-    -- Real shelf totals from the store system, matched by item number.
-    INSERT INTO online.stock_sync_line (sync_no, item_no, before_qty, after_qty)
-    SELECT v_sync_no, p.item_no, s.available_quantity, coalesce(t.in_store_total, 0)
-      FROM online.product p
-      JOIN online.online_stock s ON s.item_no = p.item_no
-      LEFT JOIN store_ops.shelf_totals() t ON t.item_no = p.item_no;
-
-    UPDATE online.online_stock s
-       SET available_quantity = l.after_qty,
-           last_synced_at     = p_at
-      FROM online.stock_sync_line l
-     WHERE l.sync_no = v_sync_no AND l.item_no = s.item_no;
-
-    -- Marking the run done hands the log to the ETL (07_sync.sql).
-    UPDATE online.stock_sync
-       SET status = 'done',
-           products_changed = (SELECT count(*) FROM online.stock_sync_line
-                                WHERE sync_no = v_sync_no AND before_qty <> after_qty)
-     WHERE sync_no = v_sync_no;
-
-    RETURN v_sync_no;
-END;
 $$;

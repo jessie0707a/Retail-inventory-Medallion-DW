@@ -19,7 +19,7 @@
 --            cancel_order()             order cancelled, held stock back on a shelf
 --            cancel_overdue_orders()    housekeeping: cancel orders not collected in time
 --            stores_with_stock()        which stores could supply a line (called by Source 3)
---            shelf_totals()             units on the shelf per product, all stores (website sync)
+--            shelf_totals()             units on the shelf per product, all stores (website stock)
 -- =============================================================================
 
 -- EAN-13 check digit: weights 1,3,1,3... over the first 12 digits.
@@ -217,7 +217,7 @@ $$;
 
 
 -- -----------------------------------------------------------------------------
--- Interface used by Source 3's website sync: units on the shelf per product,
+-- Interface used by Source 3 for the website stock: units on the shelf per product,
 -- summed over all stores. Reserved units are not available, so not counted.
 -- -----------------------------------------------------------------------------
 CREATE FUNCTION store_ops.shelf_totals()

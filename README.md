@@ -1,213 +1,191 @@
 # PetHaven Data Solution
 
-Assignment 2 prototype (32113 Advanced Database). PetHaven has five Sydney stores and an online store. **Business problem:** product stock is not updated in real time between in-store and online sales, so stock sold in one channel can still show as available in the other. The website shows one combined stock number per product, which used to be updated only once a day, so it could show stock that no store had. The prototype shortens that data extraction to every 3 minutes (the website refresh), checks real store stock at checkout before payment, and integrates **three source systems** (in-store, online, supplier) into **one data warehouse** through an ETL layer. The warehouse measures what the first two parts cannot remove: how far the website is still out of date between refreshes, what each refresh corrected, and which checkouts were blocked.
+**ETL · Data Warehouse · Medallion Architecture · Dimensional Modelling · Dashboard**
 
-Every system identifies a product by the same **item number** (`P001`). What differs is each system's **transaction ID**, its store codes, and its units and time zone:
+An end-to-end data platform prototype for PetHaven, a pet retailer with five Sydney stores and an online store. Three operational systems (store tills, supplier deliveries, online shop) each record stock in their own way: different store codes, different transaction IDs, cartons versus units, UTC versus Sydney time. This project integrates them into **one PostgreSQL data warehouse** through a **near-real-time CDC ETL** organised as **bronze → silver → gold medallion layers**, models the result as a **star schema**, and serves it through a **read-only web dashboard** for the owner, store managers and store staff.
 
-| Schema | Role | Transaction ID | Own codes and formats | Main objects |
-| --- | --- | --- | --- | --- |
-| `store_ops` | Source 1: store system (in-store tills, store stock, click & collect) | receipt number (`sale_no`) | store `101`; EAN-13 barcode as an attribute | `store`, `product`, `store_stock`, `sale`/`sale_line`, `reservation` |
-| `supply` | Source 2: supplier delivery system | supplier ID + supplier order number | location `NSW-PARRA`, **cartons**, **UTC** | `supplier`, `location`, `item`, `supplier_delivery`/`supplier_delivery_line` |
-| `online` | Source 3: online store | order ID (`order_no`) | collection point `CP-PARRAMATTA` | `product`, `online_stock` (website number), `collection_point`, `web_order`, `stock_sync`, `sync_schedule` |
-| `etl` | ETL layer | – | – | staging tables, `item_list` (warehouse product list), `store_xref` (approved store-code mapping), `v_transform`, `run_etl`, `etl_run`, `v_data_quality` |
-| `dw` | Integrated data warehouse | kept in `source_ref` | `S01`; `product_code` = the item number | `dim_product`, `dim_store`, `dim_date`, `fact_stock_event`, `sync_run`/`sync_change` (record of each website refresh), 8 report views |
+![Dashboard overview](docs/images/dashboard-overview.png)
 
-How it behaves:
+## Highlights
 
-- **In-store sale / supplier delivery / collection / cancellation**: the store's stock changes immediately; the website number waits for the next refresh.
-- **Online shopping**: items go into a **bag** up to the (possibly stale) website number; nothing is held and bags never expire. The customer is offered every store that holds at least one bag item (fewest transfers first) and **chooses** where to collect. At **checkout, before payment**, real store stock is checked and locked, so whoever checks out first gets it. If any item can't be supplied by a single store, checkout is **blocked**: nothing charged, nothing held, and the customer removes it and tries again. Otherwise the order is **paid**, each item is held where it was found, items from other stores are **transferred** to the chosen store (dispatch → in transit → receive), and the website number drops at once. Orders not collected within 3 days are cancelled by the overdue job.
-- **ETL**: every source record is captured into staging in its source format, with its transaction ID; the item is checked against the warehouse product list, the store code is mapped through the approved store-code mapping, quantities and times are converted (cartons → units, UTC → Sydney date), and the record is validated and loaded into `dw.fact_stock_event` in the same transaction. A record for an item the warehouse does not know is rejected as "Unknown item" and loads once a data steward adds the item.
-- **Website refresh**: every 3 minutes (`SYNC_INTERVAL_SECONDS = 180` in `workspace/scripts/pethaven_db.py`) the scheduler runs `online.sync_website_stock()`: the online store takes the real shelf totals from the store system and updates the website. It can also be run by hand ("refresh now"). The warehouse is not involved in setting the number; through the ETL it records each website refresh (scheduled or manual, website before/after, store changes since the last refresh, reconciliation) for the reports.
+| Area | What this project demonstrates |
+| --- | --- |
+| **ETL** | Change-data-capture triggers on every source table; extract → transform → validate → load inside the source transaction (zero lag, source and warehouse can never diverge); idempotent loads keyed on `source_ref`; reject-and-retry instead of guessing; an audit row for every pass |
+| **Medallion architecture** | Bronze staging keeps each record exactly as the source sent it; silver conforms codes, units and time zones and quarantines bad rows with a reason; gold holds only validated, business-ready data |
+| **Data warehouse** | One transaction fact table as the single history of every stock movement, conformed dimensions, report views, and reconciliation of the warehouse against the live source system |
+| **Data modelling** | Conceptual → logical → physical models; explicit grain; surrogate keys; SCD type 1; role-playing and degenerate dimensions; sign rules enforced by a check constraint |
+| **Dashboard** | Python + vanilla JS web app over the gold layer, one page per user role, every number traceable back to its source document |
+| **Quality** | 92 behaviour checks, 31 dashboard API checks, and an end-to-end SQL walkthrough that ends in an automatic PASS/FAIL summary |
 
-Documentation:
+**Stack:** PostgreSQL 15 (PL/pgSQL, triggers, views) · Python 3.11 (standard library HTTP server, psycopg2) · HTML/CSS/JavaScript modules · Docker Compose · CloudBeaver
 
-- Business case and rules: [docs/requirement_feedback_spec/Assignment2_Spec_update.md](docs/requirement_feedback_spec/Assignment2_Spec_update.md)
-- Solution design (architecture, conceptual/logical models, ETL, rationale, trade-offs): [docs/Architecture_and_Data_Model.md](docs/Architecture_and_Data_Model.md)
-- Rule → SQL → check mapping: [docs/traceability.md](docs/traceability.md)
-- Recorded end-to-end test (video script): [demo/video_demo_script.sql](demo/video_demo_script.sql)
-- Presentation plan, timing and questions: [demo/demo_runbook.md](demo/demo_runbook.md)
-- Dashboard (start, demonstrate, verify): [docs/dashboard_runbook.md](docs/dashboard_runbook.md); its brief: [docs/Dashboard_Implementation_Spec.md](docs/Dashboard_Implementation_Spec.md)
-- Verification results and limitations: [docs/implementation_notes.md](docs/implementation_notes.md)
+## Architecture
 
-## Runs in the provided Lab Environment
+```mermaid
+flowchart LR
+    subgraph SRC["Operational sources"]
+        S1["store_ops<br/>tills · shelf stock · C&C holds"]
+        S2["supply<br/>supplier deliveries (cartons, UTC)"]
+        S3["online<br/>bag · checkout · orders"]
+    end
+    subgraph BRONZE["BRONZE · etl.stg_*"]
+        B["raw records in source format<br/>+ source_ref lineage"]
+    end
+    subgraph SILVER["SILVER · etl.v_transform"]
+        V["product-list check · store-code mapping<br/>cartons→units · UTC→Sydney<br/>reject with reason"]
+    end
+    subgraph GOLD["GOLD · dw"]
+        F[("fact_stock_event")]
+        D["dim_product · dim_store · dim_date"]
+        R["5 report views"]
+    end
+    DASH["Dashboard<br/>localhost:8080"]
 
-`docker-compose.yml`, `python/Dockerfile` and `python/requirements.txt` are the course lab files, unchanged. They provide:
+    S1 & S2 & S3 -- "CDC triggers" --> B --> V -- "run_etl()" --> F
+    D --- F --> R --> DASH
+    S1 -. "live stock" .-> S3
+```
 
-- PostgreSQL 15 (`postgres:5432`, user `student`, password `student`);
-- a Python 3.11 container;
-- CloudBeaver at <http://localhost:8978>.
+## ETL pipeline
 
-The lab's Neo4j and ClickHouse containers also start, but the prototype does not use them. All project code is in `workspace/`, which the compose file mounts as `/workspace`.
+Every insert or status change in a source table fires two triggers in the same transaction:
 
-## How to run the project
+1. **Extract** — a row-level trigger copies the record, unchanged, into a staging table with a unique `source_ref` such as `SUPPLY:supplier SUP-01 order PO-1001 line 1`.
+2. **Transform and validate** — `etl.v_transform` checks the item against the warehouse product list, maps the source's store code (`101`, `NSW-PARRA`, `CP-PARRAMATTA`) to the warehouse code (`S01`), converts cartons to units and UTC to the Sydney business date, derives the event type and signed quantities, and looks up surrogate keys. A row that fails gets a `reject_reason` (for example `Unknown item P019`) and is never guessed.
+3. **Load** — `etl.run_etl()` refreshes the dimensions, inserts valid rows into the fact table in business-time order, marks every staging row `loaded`, `rejected` or `skipped`, and writes one audit row to `etl.etl_run`.
 
-You need **Docker Desktop** and **Git**. Nothing else needs installing: Python, PostgreSQL and all libraries run inside the lab containers.
+Rejected rows stay in staging and are retried on every pass, so they load as soon as a data steward fixes the reference data. Because `source_ref` is unique in staging and in the fact table, a source record can never be loaded twice.
 
-Run every command from the **repository root** (the folder that contains `docker-compose.yml`). On Windows, use **PowerShell** or **Command Prompt**. In Git Bash, see [Troubleshooting](#troubleshooting).
+Code: [`workspace/db/06_etl.sql`](workspace/db/06_etl.sql)
 
-### Step 1: Get the code (once)
+## Medallion layers
+
+| Layer | Objects | Content | Rule |
+| --- | --- | --- | --- |
+| **Bronze** | `etl.stg_store_sale_line`, `stg_supplier_delivery_line`, `stg_reservation_change`, `stg_checkout_item` | Records as captured, in source format, with lineage and load status | Append only, one row per source record |
+| **Silver** | `etl.v_transform`, `etl.item_list`, `etl.store_xref`, `etl.v_data_quality` | Conformed rows in warehouse terms; rejected rows with their reason | Reject, never guess; retried on every pass |
+| **Gold** | `dw.dim_*`, `dw.fact_stock_event`, `dw.rpt_*` | Star schema and report views | Only validated rows; every fact traces back to bronze |
+
+## Data warehouse and data modelling
+
+```mermaid
+erDiagram
+    DIM_DATE ||--o{ FACT_STOCK_EVENT : date_key
+    DIM_PRODUCT ||--o{ FACT_STOCK_EVENT : product_key
+    DIM_STORE ||--o{ FACT_STOCK_EVENT : "store_key (where stock changed)"
+    DIM_STORE ||--o{ FACT_STOCK_EVENT : "pickup_store_key (role-playing)"
+    FACT_STOCK_EVENT {
+        bigint event_id PK
+        text event_type
+        int quantity_change "signed, shelf"
+        int reserved_change "signed, held"
+        int units
+        text order_ref "degenerate dimension"
+        text source_ref UK "lineage"
+        int etl_run_id FK "audit"
+    }
+```
+
+- **Grain:** one stock-changing event for one product at one physical store. Eight event types (sale, supplier delivery, reservation, transfer out/in, collection, cancellation, blocked checkout), each with a fixed effect on shelf and reserved stock enforced by the `ck_fact_signs` check constraint.
+- **Why a transaction fact:** current stock is the sum of signed measures, stock at any point in time is the sum up to that event, and the table is a complete audit trail. Every report reads the same history.
+- **Dimensions:** conformed `dim_product` and `dim_store` with surrogate keys (SCD type 1); `dim_date` covering 2020–2035 with `date_key = YYYYMMDD` on the Sydney calendar. `pickup_store_key` reuses `dim_store` as a role-playing dimension, and `order_ref` is a degenerate dimension.
+- **Reports (gold views):** 1 current stock by store, 2 checkouts blocked before payment (potential lost sales), 3 daily and per-product sales by channel, 4 open click & collect orders with transfer status and overdue flag, 5 reconciliation of the warehouse against the live store system plus rejected source rows.
+
+The full design (conceptual, logical and physical models, rationale, trade-offs and data dictionary) is in [docs/Architecture_and_Data_Model.md](docs/Architecture_and_Data_Model.md).
+
+## Dashboard
+
+A read-only web app over the gold report views, one page per role:
+
+| Page | User | Answers |
+| --- | --- | --- |
+| **Overview** | Owner | Sales by channel, potential lost sales and their share of online demand, out-of-stock shelves, data quality, best sellers, and which store needs attention |
+| **Store stock** | Store managers | Stock left against units sold per product, low-stock filter, and a drawer with every stock movement behind a number, down to the supplier order or till receipt |
+| **Click & collect orders** | Store staff | Orders to send, in transit, ready to collect and overdue, per pickup store |
+
+![Store stock page](docs/images/dashboard-store-stock.png)
+
+Backend: [`workspace/dashboard/server.py`](workspace/dashboard/server.py) and [`queries.py`](workspace/dashboard/queries.py) (parameterised, read-only SQL over the report views). Frontend: [`workspace/dashboard/static/`](workspace/dashboard/static/). Specification: [docs/Dashboard_Implementation_Spec.md](docs/Dashboard_Implementation_Spec.md).
+
+## The business scenario
+
+The online store reads stock live from the store system, and checkout checks and locks real store stock **before payment**, so a paid order can always be fulfilled. A customer can choose any store holding at least one item for pickup; items held elsewhere are transferred (dispatch → in transit → receive). A checkout is blocked, with nothing charged, when an item sold out after it went in the bag or no single store has the whole quantity, and the warehouse records it as a potential lost sale. The sample data is a week of trading created through the source systems' own functions, so all 155 source records pass through the ETL: 146 facts loaded, 9 skipped, 0 rejected, 90 of 90 store-product pairs reconciled.
+
+## Run it
+
+You need **Docker Desktop** and **Git**. Run every command from the repository root.
 
 ```bash
 git clone https://github.com/Alfredd43/Warehousing-model.git
-```
-
-```bash
 cd Warehousing-model
+docker compose up -d                                              # PostgreSQL, Python, CloudBeaver
+docker compose exec python python /workspace/scripts/build.py      # build pethaven_demo with a week of sample data
+docker compose -f docker-compose.yml -f workspace/dashboard/compose.dashboard.yml up -d dashboard
 ```
 
-### Step 2: Start Docker Desktop
+Open the dashboard at <http://localhost:8080>. The first `docker compose up` downloads images and can take several minutes; give PostgreSQL 20–30 seconds before `build.py`. The build is safe to rerun and only ever drops `pethaven_demo` and `pethaven_check`.
 
-Open Docker Desktop and wait until it says the engine is running. Every `docker` command below fails while Docker Desktop is closed.
+**Explore in SQL:** open CloudBeaver at <http://localhost:8978> (host `postgres`, port `5432`, database `pethaven_demo`, user/password `student`/`student`) and run [demo/video_demo_script.sql](demo/video_demo_script.sql) one statement at a time. It sends one event through each source, shows each layer from bronze to gold, the reports and the dashboard, runs a data-validation test, and ends with an automatic PASS/FAIL summary (T1–T11).
 
-If you have another copy of the course lab (for example from the workshops), stop it first. Run this in **that lab's folder**, without `-v`:
-
-```bash
-docker compose down
-```
-
-Both copies use the same container names (`student-postgres`, ...), so only one can run at a time. The other lab's data stays in its own `data/` folder; `docker compose up -d` in that folder brings it back later.
-
-### Step 3: Start the Lab Environment
-
-```bash
-docker compose up -d
-```
-
-- **First time:** this downloads the database images and builds the Python container. It needs internet access and can take several minutes.
-- **After that:** it starts in seconds.
-
-Check that all five containers are `Up`:
-
-```bash
-docker compose ps
-```
-
-The first time PostgreSQL starts, it needs about 20–30 seconds to initialise. Wait that long before Step 4, or you may see `Connection refused`.
-
-### Step 4: Build the database (one command)
-
-```bash
-docker compose exec python python /workspace/scripts/build.py
-```
-
-This recreates the database `pethaven_demo`, creates the five schemas, loads the reference data and a week of sample trading through the source systems (so it all passes through the ETL), and runs two refreshes, the last at build time. It ends with a summary: 155 source records staged, 146 stock events loaded, 0 rejected, 0 pending, 0 not reconciled. It does not start the automatic refresh (Step 5).
-
-Safe to rerun at any time. Only `pethaven_demo` and `pethaven_check` are ever dropped; the lab's own `lab` database is never touched.
-
-### Step 5: Run the demo
-
-**In CloudBeaver** (easiest): open <http://localhost:8978>, add a PostgreSQL connection (host `postgres`, port `5432`, database **`pethaven_demo`**, user/password `student`/`student`), then open [demo/video_demo_script.sql](demo/video_demo_script.sql) (the recorded end-to-end test) and run the SQL one statement at a time. Reconnect after every rebuild.
-
-**Start the automatic refresh** (every 3 minutes) when you want it; it keeps running in the background until you stop it or the containers stop:
-
-```bash
-docker compose exec python python /workspace/scripts/demo.py scheduler start
-```
-
-`scheduler status` shows the interval, the last and the next refresh; `scheduler stop` stops it. Leave it stopped while you record the step-by-step demo, so the stale website number stays until you run the website refresh yourself.
-
-**In the terminal**: every command starts with `docker compose exec python python /workspace/scripts/demo.py`. Items are given by item number (`P001`), the same in every system; stores can be given as warehouse codes (`S01`), and the script prints each system's own store code.
+**Make your own events:** `docker compose exec python python /workspace/scripts/demo.py <command>`
 
 | Command | What it does |
 | --- | --- |
 | `sale S01 P003 2 P005 1` | In-store till sale (one receipt, any number of items) |
-| `supplier-delivery S03 P001 5 [--supplier SUP-01] [--order PO-2001]` | Supplier delivery, in cartons, for one supplier order |
-| `order 2026 P009 1 P018 1 [--pickup S02]` | New bag from a customer postcode: shows pickup options, then checks out (real stock checked before payment) |
-| `options 10` | Pickup options for bag 10 |
-| `remove 10 P013` / `checkout 10 [--pickup S02]` | After a blocked checkout: remove an item from bag 10 / check out again |
-| `cancel-overdue` | Cancel click-and-collect orders not collected within 3 days of the whole order being ready |
-| `dispatch 6` / `receive 6` | Send order 6's lines held at other stores to its pickup store / book them in there |
-| `collect 6` / `cancel 6` | Customer collects / cancels online order 6 |
-| `online` | Website number vs real stock per product |
-| `sync` | **Refresh now** (manual): stale "before", refresh log, every number that changed |
-| `scheduler start [--interval N]` / `stop` / `status` | Automatic refresh every `SYNC_INTERVAL_SECONDS` (180 s) |
-| `etl` | Run one ETL pass by hand; show the latest ETL runs |
-| `add-item P019` | Add an item to the warehouse product list (data steward) |
-| `codes` | The item list and each store's code in every system |
-| `report stock [S01]` / `staleness` / `blocked` / `sales` / `reservations` / `reconciliation` / `all` | Reports 1–6 |
+| `supplier-delivery S03 P001 5` | Supplier delivery in cartons |
+| `order 2026 P009 1 P018 1 [--pickup S02]` | Online bag from a customer postcode: pickup options, then checkout |
+| `remove 10 P013` / `checkout 10` | After a blocked checkout: edit the bag and check out again |
+| `dispatch 6` / `receive 6` / `collect 6` / `cancel 6` | Click & collect order steps |
+| `cancel-overdue` | Cancel orders not collected within 3 days of being ready |
+| `etl` | Run one ETL pass by hand and show the latest runs |
+| `add-item P019` | Data steward adds an item to the product list; its rejected rows load on the next pass |
+| `report stock [S01]` / `blocked` / `sales` / `reservations` / `reconciliation` / `all` | Reports 1–5 |
 
-The recorded end-to-end test is [demo/video_demo_script.sql](demo/video_demo_script.sql); the presentation that plays it is planned in [demo/demo_runbook.md](demo/demo_runbook.md).
-
-**In the dashboard** (web app over the same database):
+**Run the checks** (each builds a separate `pethaven_check` database):
 
 ```bash
-docker compose -f docker-compose.yml -f workspace/dashboard/compose.dashboard.yml up -d dashboard
+docker compose exec python python /workspace/tests/check_demo.py       # TOTAL: 92 checks - PASS 92
+docker compose exec python python /workspace/tests/check_dashboard.py  # TOTAL: 31 checks - PASS 31
 ```
 
-Open <http://localhost:8080>. Its pages answer the four data use cases, grouped by role: **Overview** (UC1, owner: sales, best sellers, potential lost sales and which store needs attention), **Website stock** (UC2, owner), **Store stock** (UC3, store managers) and **Click & collect orders** (UC4, store staff). It is read-only: sales, deliveries, orders and the manual refresh are made with `demo.py`. Website stock shows the automatic refresh's interval, the time since the last refresh and a countdown to the next one. The overlay adds a `dashboard` service and leaves the lab files unchanged. How to start and check it: [docs/dashboard_runbook.md](docs/dashboard_runbook.md).
-
-### Step 6: Run the checks
-
-```bash
-docker compose exec python python /workspace/tests/check_demo.py
-```
-
-Builds a separate database, `pethaven_check`, runs scripted business events and checks every rule in [docs/traceability.md](docs/traceability.md): immediate store updates, website staleness, bag, pickup options and checkout with the stock check before payment, first-to-checkout wins, transfers to the chosen store, blocked checkouts, overdue cancellation, online sales in the sales report, carton/UTC conversion, one item number in every system, transaction IDs in the lineage, rejection and recovery of unknown items, refresh before/after and reconciliation. It ends with `TOTAL: 105 checks - PASS 105, FAIL 0`.
-
-The automatic refresh has its own checks (it starts the scheduler with a 2-second interval on `pethaven_check` and checks it refreshes at that interval). The run ends with `TOTAL: 17 checks - PASS 17, FAIL 0`:
-
-```bash
-docker compose exec python python /workspace/tests/check_scheduler.py
-```
-
-The dashboard's API has its own checks, also on `pethaven_check`. The run ends with `TOTAL: 45 checks - PASS 45, FAIL 0`:
-
-```bash
-docker compose exec python python /workspace/tests/check_dashboard.py
-```
-
-### Step 7: Stop the lab
-
-```bash
-docker compose stop
-```
-
-Your data is kept. Avoid `docker compose down -v` and do not delete `data/`; if that happens, rerun Step 4. Stopping the lab also stops the automatic refresh; start it again after the next `docker compose up -d`.
+Every business rule is mapped to its SQL and its checks in [docs/traceability.md](docs/traceability.md).
 
 ### Troubleshooting
 
 | Message | Cause and fix |
 | --- | --- |
-| `failed to connect to the docker API` or `Cannot connect to the Docker daemon` | Docker Desktop is not running. Start it, wait until the engine is running, and retry. |
-| `Conflict. The container name "/student-postgres" is already in use` | Another copy of the course lab exists. In that lab's folder run `docker compose down`, without `-v`, then repeat Step 3. |
-| `Connection refused` from `build.py` or `demo.py` | PostgreSQL is still starting. Wait 20–30 seconds and run the command again. |
-| `can't open file '/workspace/C:/Program Files/Git/...'` | Git Bash rewrote the `/workspace` path. Use PowerShell, or put `MSYS_NO_PATHCONV=1` in front of the command, for example `MSYS_NO_PATHCONV=1 docker compose exec python python /workspace/scripts/build.py`. |
-| `the input device is not a TTY` | Add `-T` after `exec` (`docker compose exec -T python python ...`). |
-| Dashboard says "Database or server unavailable" | The lab was started from another folder, so its network is different. See [docs/dashboard_runbook.md](docs/dashboard_runbook.md), section 1. |
-| `port is already allocated` (5432, 8978, ...) | Another program uses that port, often a locally installed PostgreSQL. Stop that program, then repeat Step 3. |
-| Dashboard says "Automatic refresh: not running" | The scheduler stopped (for example the `python` container restarted). Run `demo.py scheduler start` again; its log is in `/tmp/pethaven_sync_scheduler.log` inside the `python` container. |
-
+| `Cannot connect to the Docker daemon` | Docker Desktop is not running. Start it and retry. |
+| `Connection refused` from `build.py` | PostgreSQL is still starting. Wait 20–30 seconds and retry. |
+| `container name "/student-postgres" is already in use` | Another copy of this project is running. Run `docker compose down` (without `-v`) in that copy's folder. |
+| Dashboard says "Database or server unavailable" | The dashboard and PostgreSQL are on different Docker networks. Connect them: `docker network connect $(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' student-postgres) student-dashboard`. More in [docs/dashboard_runbook.md](docs/dashboard_runbook.md). |
+| `port is already allocated` | Another program uses 5432, 8978 or 8080. Stop it and retry. |
+| Git Bash rewrites `/workspace` | Use PowerShell, or prefix the command with `MSYS_NO_PATHCONV=1`. |
 
 ## Repository layout
 
 ```text
-docker-compose.yml, python/            Lab Environment (unchanged course files)
 workspace/
-  db/01_schemas.sql                    five schemas
-  db/02_store_ops.sql                  Source 1: store system
-  db/03_supply.sql                     Source 2: supplier delivery system
-  db/04_online.sql                     Source 3: online store
-  db/05_warehouse.sql                  star schema + website refresh record
-  db/06_etl.sql                        extract -> transform -> validate -> load
-  db/07_sync.sql                       load each website refresh into the warehouse (for reporting)
-  db/08_reports.sql                    report views
-  db/seed/01_reference_data.sql        stores, items, suppliers, store codes per system, warehouse product list
-  db/seed/02_business_history.sql      a week of trading and two website refreshes
-  scripts/pethaven_db.py               shared settings, incl. SYNC_INTERVAL_SECONDS = 180
-  scripts/build.py                     rebuild pethaven_demo
-  scripts/demo.py                      demo commands (incl. scheduler start / stop / status)
-  scripts/sync_scheduler.py            runs the website refresh every SYNC_INTERVAL_SECONDS
-  tests/check_demo.py                  105 behaviour checks
-  tests/check_scheduler.py             17 automatic-sync checks
-  tests/check_dashboard.py             45 dashboard API checks
-  dashboard/server.py                  dashboard: local HTTP server and API routes
-  dashboard/queries.py                 read-only queries over the report views
-  dashboard/static/                    dashboard pages (HTML, CSS, JavaScript modules)
-  dashboard/compose.dashboard.yml      optional Compose overlay that runs the dashboard on port 8080
-demo/                                  presentation and end-to-end test material
-  video_demo_script.sql                recorded end-to-end test video (~10 min): test inputs, ETL code, warehouse, reports and dashboard UC1-UC4, validation test, T1-T11 PASS/FAIL
-  demo_runbook.md                      presentation plan (10 min): 3-4 slides, the video sped up, timing, questions
-docs/                                  design, traceability, dashboard runbook, implementation notes
-  requirement_feedback_spec/           brief, Spec, tutor feedback, subject notes
-data/                                  lab database files created by Docker (not in Git)
+  db/01_schemas.sql                 five schemas and the medallion layers
+  db/02_store_ops.sql               source 1: store system (tills, stock, click & collect)
+  db/03_supply.sql                  source 2: supplier deliveries
+  db/04_online.sql                  source 3: online store (live stock, bag, checkout)
+  db/05_warehouse.sql               gold: star schema
+  db/06_etl.sql                     bronze + silver: CDC extract, transform, validate, load
+  db/07_reports.sql                 gold: report views
+  db/seed/                          reference data and a week of trading
+  scripts/                          build.py, demo.py, shared helpers
+  dashboard/                        server, queries, static pages, Compose overlay
+  tests/                            check_demo.py, check_dashboard.py
+demo/video_demo_script.sql          end-to-end SQL walkthrough (T1-T11)
+docs/                               architecture and data model, traceability, dashboard spec and runbook,
+                                    implementation notes, plain-language guide
+docker-compose.yml, python/         Docker environment
 ```
+
+## Documentation
+
+- [Architecture and data model](docs/Architecture_and_Data_Model.md): conceptual, logical and physical models, ETL and medallion design, rationale, trade-offs, data dictionary
+- [Traceability](docs/traceability.md): business rule → SQL → check
+- [Dashboard specification](docs/Dashboard_Implementation_Spec.md) and [runbook](docs/dashboard_runbook.md)
+- [Implementation notes](docs/implementation_notes.md): verification results and limitations
+- [How PetHaven works](docs/How_PetHaven_Works.html): a plain-language guide

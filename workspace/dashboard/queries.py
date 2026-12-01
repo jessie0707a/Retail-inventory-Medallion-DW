@@ -1,7 +1,7 @@
 """Read-only queries behind the dashboard's GET endpoints.
 
 Every function takes an open connection and the request's query parameters
-and returns a ``Result``. The report views in db/08_reports.sql are used as
+and returns a ``Result``. The report views in db/07_reports.sql are used as
 they are; the supplemental queries here only join existing tables (stable
 identifiers, event history and lineage) and never recompute a report rule.
 
@@ -119,22 +119,9 @@ def quality_summary(conn) -> dict:
     return r
 
 
-def schedule_summary(conn) -> dict:
-    """The automatic sync as the staleness report shows it."""
-    r = row(conn, """
-        SELECT scheduler_status, extract(epoch FROM sync_interval)::integer AS interval_seconds,
-               next_sync_at, last_sync_at, last_sync_trigger
-          FROM dw.rpt_online_staleness""")
-    return r
-
-
 def status(conn, params) -> Result:
-    last = row(conn, """
-        SELECT sync_id, source_sync_no::text AS source_sync_no, run_at, triggered_by
-          FROM dw.sync_run ORDER BY sync_id DESC LIMIT 1""")
-    return Result({"last_sync": last, "schedule": schedule_summary(conn), "quality": quality_summary(conn)},
-                  provenance=["dw.sync_run", "dw.rpt_online_staleness", "etl.v_data_quality",
-                              "dw.rpt_reconciliation"])
+    return Result({"quality": quality_summary(conn)},
+                  provenance=["etl.v_data_quality", "dw.rpt_reconciliation"])
 
 
 def health(conn, params) -> Result:
@@ -146,25 +133,11 @@ def health(conn, params) -> Result:
 # --- Overview: what the owner needs to act on -----------------------------------------
 def overview(conn, params) -> Result:
     """Headline numbers and attention lists, all from the existing report views."""
-    website = row(conn, """
-        SELECT count(*)                                                   AS products,
-               count(*) FILTER (WHERE status <> 'matches')                AS out_of_date,
-               count(*) FILTER (WHERE overstated_by > 0)                  AS overstated,
-               count(*) FILTER (WHERE overstated_by < 0)                  AS understated
-          FROM dw.rpt_online_vs_actual""")
-    website["rows"] = rows(conn, """
-        SELECT product_code, product_name, online_shown, actual_in_store, overstated_by AS difference
-          FROM dw.rpt_online_vs_actual WHERE status <> 'matches'
-         ORDER BY abs(overstated_by) DESC, product_code LIMIT 6""")
-    sync = row(conn, """
-        SELECT scheduler_status, extract(epoch FROM sync_interval)::integer AS interval_seconds,
-               next_sync_at, last_sync_at, last_sync_trigger, pending_events
-          FROM dw.rpt_online_staleness""")
     sales = {r["channel"]: r for r in rows(conn, """
         SELECT channel, sum(units_sold)::integer AS units, sum(sales_value_at_current_price) AS value
           FROM dw.rpt_daily_sales WHERE full_date > current_date - 7
          GROUP BY channel""")}
-    # Best sellers: Report 4 per product (in-store = till sales; online = paid
+    # Best sellers: Report 3 per product (in-store = till sales; online = paid
     # order items less cancellations).
     best = rows(conn, """
         SELECT s.product_code, s.product_name,
@@ -205,7 +178,7 @@ def overview(conn, params) -> Result:
     out_of_stock = row(conn, """
         SELECT count(*) AS shelves, count(DISTINCT store_code) AS stores
           FROM dw.rpt_current_stock_by_store WHERE in_store_quantity = 0""")
-    return Result({"website": website, "sync": sync, "out_of_stock": out_of_stock,
+    return Result({"out_of_stock": out_of_stock,
                    "sales_7_days": {ch: {"units": sales.get(ch, {}).get("units") or 0,
                                          "value": sales.get(ch, {}).get("value") or 0}
                                     for ch in ("in-store", "online")},
@@ -213,88 +186,14 @@ def overview(conn, params) -> Result:
                    "stores": [s for s in stores if s["blocked"] or s["out_of_stock"] or s["overdue_orders"]],
                    "quality": quality_summary(conn)},
                   scope="All five stores; sales and potential lost sales over the last 7 days",
-                  provenance=["dw.rpt_online_vs_actual", "dw.rpt_online_staleness", "dw.rpt_daily_sales",
+                  provenance=["dw.rpt_daily_sales",
                               "dw.rpt_product_sales", "dw.rpt_checkout_blocked", "dw.rpt_current_stock_by_store",
                               "dw.rpt_open_reservations"])
 
 
-# --- Page A: Website & Sync (Report 2) ------------------------------------------------
-def website_stock(conn, params) -> Result:
-    comparison = rows(conn, """
-        SELECT v.product_code, v.product_name, d.category,
-               v.online_shown, v.actual_in_store, v.overstated_by AS difference,
-               CASE WHEN v.overstated_by > 0 THEN 'higher'
-                    WHEN v.overstated_by < 0 THEN 'lower' ELSE 'equal' END AS comparison,
-               v.synced_at
-          FROM dw.rpt_online_vs_actual v
-          JOIN dw.dim_product d USING (product_code)
-         ORDER BY abs(v.overstated_by) DESC, v.product_code""")
-    staleness = row(conn, """
-        SELECT s.*, extract(epoch FROM s.sync_interval)::integer AS interval_seconds
-          FROM dw.rpt_online_staleness s""")
-    unlisted_online = value(conn, """
-        SELECT count(*) FROM online.product p
-         WHERE NOT EXISTS (SELECT 1 FROM etl.item_list l WHERE l.item_no = p.item_no)""")
-    warnings = []
-    if unlisted_online:
-        warnings.append(f"{unlisted_online} online item(s) are not on the warehouse product list and are not compared.")
-    # How wrong the website was before each refresh: the latest refreshes, and
-    # a summary of the last 7 days.
-    history = rows(conn, """
-        SELECT sync_id, run_at, triggered_by, extract(epoch FROM since_previous)::integer AS since_previous_seconds,
-               stock_events_since_previous, website_numbers_corrected, products_too_high, products_too_low,
-               units_overstated, units_understated
-          FROM dw.rpt_refresh_history ORDER BY sync_id DESC LIMIT 10""")
-    history_7_days = row(conn, """
-        SELECT count(*) AS refreshes,
-               count(*) FILTER (WHERE website_numbers_corrected > 0) AS with_corrections,
-               coalesce(max(website_numbers_corrected), 0) AS most_corrected,
-               coalesce(sum(units_overstated), 0)::integer AS units_overstated
-          FROM dw.rpt_refresh_history WHERE run_at > now() - interval '7 days'""")
-    return Result(
-        {"comparison": comparison, "staleness": staleness, "quality": quality_summary(conn),
-         "unmapped_online_products": unlisted_online,
-         "history": history, "history_7_days": history_7_days},
-        scope="All five stores combined; items on the warehouse product list",
-        provenance=["dw.rpt_online_vs_actual (online.online_stock + dw.fact_stock_event)",
-                    "dw.rpt_online_staleness", "dw.rpt_refresh_history"],
-        warnings=warnings)
-
-
-def sync_latest(conn, params) -> Result:
-    sync_id = int_param(params, "sync_id", None, 1)
-    runs = rows(conn, """
-        SELECT sync_id, source_sync_no::text AS source_sync_no, run_at, triggered_by, events_processed,
-               numbers_changed, store_mismatches
-          FROM dw.sync_run ORDER BY sync_id DESC""")
-    if not runs:
-        return Result({"run": None, "runs": [], "website_changes": [], "store_changes": []},
-                      provenance=["dw.sync_run"])
-    if sync_id is None:
-        run = runs[0]
-    else:
-        run = next((r for r in runs if r["sync_id"] == sync_id), None)
-        if run is None:
-            raise NotFound(f"Sync {sync_id} is not recorded")
-    changes = rows(conn, """
-        SELECT s.store_code, s.store_name, p.product_code, p.product_name, c.measure,
-               c.before_qty, c.after_qty, c.after_qty - c.before_qty AS change
-          FROM dw.sync_change c
-          JOIN dw.dim_store s   ON s.store_key = c.store_key
-          JOIN dw.dim_product p ON p.product_key = c.product_key
-         WHERE c.sync_id = %s AND c.changed
-         ORDER BY c.measure <> 'online_available', abs(c.after_qty - c.before_qty) DESC,
-                  p.product_code, s.store_code, c.measure""", (run["sync_id"],))
-    website = [c for c in changes if c["measure"] == "online_available"]
-    store = [c for c in changes if c["measure"] != "online_available"]
-    return Result({"run": run, "runs": runs, "website_changes": website, "store_changes": store,
-                   "is_latest": run["sync_id"] == runs[0]["sync_id"]},
-                  provenance=["dw.sync_run", "dw.sync_change" if sync_id else "dw.rpt_last_sync_changes"])
-
-
-# --- Page B: Store Inventory (Report 1) --------------------------------------------------
+# --- Store stock (Report 1) --------------------------------------------------
 def stock(conn, params) -> Result:
-    # Units sold in the last 7 days: Report 4 per product (in-store = till sales at
+    # Units sold in the last 7 days: Report 3 per product (in-store = till sales at
     # that store; online = paid order items less cancellations, at the pickup store).
     data = rows(conn, """
         WITH sold AS (
@@ -372,9 +271,9 @@ def stock_events(conn, params) -> Result:
                               "supply.supplier (supplier names, read from the supplier system)"])
 
 
-# --- Page C: Checkout & Fulfilment (Report 3) ----------------------------------------------
+# --- Potential lost sales (Report 2) ------------------------------------------------------
 REASON_LABELS = {
-    "stale": "Combined stock insufficient",
+    "sold_out": "Sold out after it went in the bag",
     "split": "No single store could supply the quantity",
 }
 
@@ -387,10 +286,9 @@ def checkout_blocked(conn, params) -> Result:
                sc.stg_id::text AS stg_id, b.basket, sc.basket_id::text AS basket_id,
                b.attempted_at, b.product_code, b.product_name, b.quantity_in_bag AS requested,
                b.quantity_in_bag * p.unit_price AS value,
-               b.website_showed AS website_shown_then,
                b.actual_combined_at_checkout AS combined_available_then,
                ps.store_code AS pickup_store_code, b.pickup_store, b.reason AS report_reason,
-               CASE WHEN starts_with(b.reason, 'stock sold since the last refresh') THEN 'stale' ELSE 'split' END AS reason_code
+               CASE WHEN starts_with(b.reason, 'sold out') THEN 'sold_out' ELSE 'split' END AS reason_code
           FROM dw.rpt_checkout_blocked b
           JOIN dw.dim_product p ON p.product_code = b.product_code
           JOIN dw.fact_stock_event f
@@ -434,10 +332,7 @@ def checkout_attempt(conn, params, attempt_no: str) -> Result:
                      if r["attempt_no"] == attempt_no}
     for it in items:
         rec = reconstructed.get(it["event_id"])
-        it["report_website_shown"] = rec["website_shown_then"] if rec else None
         it["report_combined_available"] = rec["combined_available_then"] if rec else None
-        it["website_values_differ"] = (rec is not None and rec["website_shown_then"] is not None
-                                       and rec["website_shown_then"] != it["website_qty_shown"])
     other_attempts = rows(conn, """
         SELECT attempt_no::text AS attempt_no, attempted_at, outcome, order_no::text AS order_no
           FROM online.checkout_attempt WHERE basket_id = %s ORDER BY attempt_no""",

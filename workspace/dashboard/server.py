@@ -47,8 +47,6 @@ GET_ROUTES = [
     (r"/api/health", queries.health),
     (r"/api/status", queries.status),
     (r"/api/overview", queries.overview),
-    (r"/api/website-stock", queries.website_stock),
-    (r"/api/sync/latest", queries.sync_latest),
     (r"/api/stock", queries.stock),
     (r"/api/stock/events", queries.stock_events),
     (r"/api/checkout/blocked", queries.checkout_blocked),

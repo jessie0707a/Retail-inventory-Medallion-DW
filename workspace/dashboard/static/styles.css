@@ -25,7 +25,7 @@
   --info: #3F5A73;
   --info-bg: #E9EFF4;
   --focus: #84441F;
-  --chart-website: #F2692A;
+  --chart-sold: #F2692A;
   --chart-warehouse: #3A3631;
   --chart-reserved: #C9BCAE;
 
@@ -231,7 +231,7 @@ tbody tr.group-row td { background: var(--surface-subtle); font-weight: 600; }
 .bar-pair { display: flex; flex-direction: column; gap: 4px; justify-content: center; min-width: 0; }
 .bar-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .bar { height: 11px; border-radius: 3px; min-width: 2px; }
-.bar.web { background: var(--chart-website); }
+.bar.web { background: var(--chart-sold); }
 .bar.wh { background: var(--chart-warehouse); }
 .bar-val { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
 .axis-note { font-size: 12px; color: var(--text-muted); margin-top: 10px; }

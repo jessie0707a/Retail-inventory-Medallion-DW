@@ -3,14 +3,12 @@
 import { get } from "./api.js";
 import { h, clear, append, icon, fmt, announce } from "./components/ui.js";
 import overview from "./pages/overview.js";
-import website from "./pages/website.js";
 import inventory from "./pages/inventory.js";
 import orders from "./pages/orders.js";
 
-// Grouped by the role that uses each page (Spec 9).
+// Grouped by the role that uses each page.
 const PAGES = [
   { id: "overview", label: "Overview", icon: "overview", module: overview, group: "Owner" },
-  { id: "website", label: "Website stock", icon: "website", module: website, group: "Owner" },
   { id: "inventory", label: "Store stock", icon: "inventory", module: inventory, group: "Store managers" },
   { id: "orders", label: "Click & collect orders", icon: "orders", module: orders, group: "Store staff" },
 ];
@@ -87,7 +85,7 @@ const app = {
     }
   },
 
-  // Re-read every report on the current page (never runs sync or ETL).
+  // Re-read every report on the current page (never runs the ETL).
   async refresh() {
     const [okStatus, okPage] = await Promise.all([
       app.refreshStatus(),
